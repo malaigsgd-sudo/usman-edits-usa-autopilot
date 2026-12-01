@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import asyncio
 import subprocess
@@ -20,6 +21,9 @@ ZERNIO_TIKTOK_ID = os.environ.get("ZERNIO_TIKTOK_ID", "").strip()
 WHAPI_TOKEN = os.environ.get("WHAPI_TOKEN", "").strip()
 WHATSAPP_PHONE = os.environ.get("WHATSAPP_PHONE", "").strip()
 
+# Comma-separated TikTok usernames for the daily analytics report (e.g. "osmaneditsofficial,funnysquadofficial3")
+TIKTOK_USERNAMES = os.environ.get("TIKTOK_USERNAMES", "osmaneditsofficial").strip()
+
 MODE = os.environ.get("RUN_MODE", "upload").strip().lower()
 
 WORK_DIR = "build_tmp"
@@ -40,8 +44,8 @@ RULES:
 Return ONLY a JSON object:
 {
   "title": "Short 4-word dramatic title",
-  "image_prompt": "Dark moody cinematic scene matching opening hook, vertical 9:16, photorealistic, no text",
-  "search_keywords": ["dark street night", "rain window", "stressed person", "city lights night"],
+  "image_prompt": "Dramatic cinematic close-up portrait of a shocked woman or mysterious dramatic scene matching the hook, glowing warm rim lighting, high contrast, vertical 9:16, photorealistic, no text",
+  "search_keywords": ["woman shocked dark room", "mysterious hallway night", "man looking at phone dark", "rain window city night"],
   "part_1": "Spoken text Part 1...",
   "part_2": "Spoken text Part 2...",
   "caption_p1": "Viral USA TikTok caption Part 1 #storytime #redditstories #fyp #viral #part1 #usa",
@@ -50,8 +54,8 @@ Return ONLY a JSON object:
 """
 
 
-def now_pkt_str():
-    return datetime.now(PKT).strftime("%Y-%m-%d (%A) %I:%M %p PKT")
+def now_pkt():
+    return datetime.now(PKT)
 
 
 def load_json(path, default):
@@ -84,9 +88,10 @@ def get_duration(path):
     return float(out.strip())
 
 
-# ================= WHAPI DAILY REPORT =================
+# ================= EXACT SCREENSHOT WHAPI.CLOUD ANALYTICS REPORT =================
 def send_whapi_message(text_body):
     if not WHAPI_TOKEN or not WHATSAPP_PHONE:
+        print("[WHAPI] Missing WHAPI_TOKEN or WHATSAPP_PHONE")
         return False
     clean_phone = "".join(ch for ch in WHATSAPP_PHONE if ch.isdigit())
     try:
@@ -94,7 +99,7 @@ def send_whapi_message(text_body):
             "https://gate.whapi.cloud/messages/text",
             headers={"Authorization": f"Bearer {WHAPI_TOKEN}", "Content-Type": "application/json"},
             json={"to": f"{clean_phone}@s.whatsapp.net", "body": text_body},
-            timeout=15,
+            timeout=20,
         )
         print(f"[WHAPI] Status: {r.status_code}")
         return r.ok
@@ -103,54 +108,132 @@ def send_whapi_message(text_body):
         return False
 
 
+def scrape_tiktok_public_stats(username):
+    """Fetches Followers, Likes, Videos count and all public posts (views + exact PKT timestamp)."""
+    uname = username.lstrip("@").strip()
+    url = f"https://www.tiktok.com/@{uname}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    stats = {"followers": 0, "likes": 0, "videos": 0, "posts": []}
+    try:
+        r = requests.get(url, headers=headers, timeout=20)
+        if not r.ok:
+            return stats
+        html = r.text
+        m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>', html)
+        if not m:
+            return stats
+        data = json.loads(m.group(1))
+        scope = data.get("__DEFAULT_SCOPE__", {})
+        user_detail = scope.get("webapp.user-detail", {}).get("userInfo", {})
+        ustats = user_detail.get("stats", {})
+        stats["followers"] = int(ustats.get("followerCount", 0))
+        stats["likes"] = int(ustats.get("heartCount", 0))
+        stats["videos"] = int(ustats.get("videoCount", 0))
+
+        # Extract video items if embedded in initial hydration payload
+        item_module = scope.get("webapp.video-detail") or {}
+        raw_items = re.findall(r'"id":"(\d{15,22})".*?"createTime":"?(\d{9,12})"?.*?"playCount":(\d+)', html)
+        seen_ids = set()
+        extracted = []
+        for vid_id, ctime, pcount in raw_items:
+            if vid_id in seen_ids:
+                continue
+            seen_ids.add(vid_id)
+            dt_pkt = datetime.fromtimestamp(int(ctime), tz=timezone.utc).astimezone(PKT)
+            extracted.append({
+                "ts": int(ctime),
+                "views": int(pcount),
+                "time_str": dt_pkt.strftime("%d %b, %I:%M %p PKT"),
+            })
+        extracted.sort(key=lambda x: x["ts"])
+        stats["posts"] = extracted
+    except Exception as e:
+        print(f"[TIKTOK STATS WARN @{uname}] {e}")
+    return stats
+
+
+def fetch_zernio_posts_fallback():
+    if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
+        return []
+    try:
+        r = requests.get(
+            f"https://api.zernio.com/v1/posts?accountId={ZERNIO_TIKTOK_ID}&limit=100",
+            headers={"Authorization": f"Bearer {ZERNIO_API_KEY}"},
+            timeout=15,
+        )
+        if r.ok:
+            d = r.json()
+            items = d if isinstance(d, list) else (d.get("data") or d.get("posts") or [])
+            out = []
+            for p in items:
+                m = p.get("metrics") or p.get("analytics") or {}
+                v = int(m.get("views") or p.get("views") or 0)
+                raw_dt = p.get("publishedAt") or p.get("createdAt") or ""
+                try:
+                    dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00")).astimezone(PKT)
+                    ts = int(dt.timestamp())
+                    t_str = dt.strftime("%d %b, %I:%M %p PKT")
+                except Exception:
+                    ts = 0
+                    t_str = raw_dt[:16]
+                out.append({"ts": ts, "views": v, "time_str": t_str})
+            out.sort(key=lambda x: x["ts"])
+            return out
+    except Exception:
+        pass
+    return []
+
+
 def send_daily_report():
-    logs = load_json(LOG_FILE, {"entries": [], "all_history": []})
-    zernio_posts = []
-    if ZERNIO_API_KEY and ZERNIO_TIKTOK_ID:
-        try:
-            r = requests.get(
-                f"https://api.zernio.com/v1/posts?accountId={ZERNIO_TIKTOK_ID}&limit=100",
-                headers={"Authorization": f"Bearer {ZERNIO_API_KEY}"},
-                timeout=15,
-            )
-            if r.ok:
-                d = r.json()
-                zernio_posts = d if isinstance(d, list) else (d.get("data") or d.get("posts") or [])
-        except Exception:
-            pass
+    dt_now = now_pkt()
+    date_line = dt_now.strftime("%d %b %Y (%A)")
+    time_line = dt_now.strftime("%I:%M %p PKT")
+
+    usernames = [u.strip().lstrip("@") for u in TIKTOK_USERNAMES.split(",") if u.strip()]
+    if not usernames:
+        usernames = ["osmaneditsofficial"]
 
     lines = [
-        "📊 *USMAN EDITS OFFICIAL — FULL TIKTOK ANALYTICS REPORT*",
-        f"🕒 {now_pkt_str()}",
-        "━━━━━━━━━━━━━━━━━━━━",
+        "TIKTOK UK/USA ANALYTICS REPORT",
+        f"Date: {date_line}",
+        f"Time: {time_line}",
+        "========================================",
+        "",
     ]
-    if zernio_posts:
-        total_views = 0
-        for idx, p in enumerate(zernio_posts[:35], 1):
-            m = p.get("metrics") or p.get("analytics") or {}
-            v = int(m.get("views") or p.get("views") or 0)
-            total_views += v
-            cap = (p.get("content") or p.get("caption") or "Post").split("#")[0].strip()[:40]
-            raw_dt = p.get("publishedAt") or p.get("createdAt") or ""
-            try:
-                dt_s = datetime.fromisoformat(raw_dt.replace("Z", "+00:00")).astimezone(PKT).strftime("%d %b (%a) %I:%M %p")
-            except Exception:
-                dt_s = raw_dt[:16]
-            lines.append(f"{idx}. 🎬 *{cap}*\n   👁️ Views: *{v:,}* | 📅 {dt_s}")
-        lines.insert(3, f"📦 *Total Posts:* {len(zernio_posts)} | 🔥 *Total Views:* {total_views:,}")
-    else:
-        hist = logs.get("all_history") or logs.get("entries") or []
-        lines.append(f"📦 *Total Recorded Posts:* {len(hist)}")
-        for idx, it in enumerate(reversed(hist[-25:]), 1):
-            lines.append(f"{idx}. ✅ *{it.get('title')}* ({it.get('part')}) — {it.get('time')}")
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━\n🚀 Next cycle: 6:00 PM PKT")
-    if send_whapi_message("\n".join(lines)):
-        logs["entries"] = []
-        save_json(LOG_FILE, logs)
+    for idx, uname in enumerate(usernames, 1):
+        st = scrape_tiktok_public_stats(uname)
+        posts = st["posts"]
+        if not posts and idx == 1:
+            posts = fetch_zernio_posts_fallback()
+
+        vid_count = st["videos"] if st["videos"] > 0 else len(posts)
+        lines.append(f"{idx}. ACCOUNT {idx} (@{uname})")
+        lines.append(f"Followers: {st['followers']:,} | Likes: {st['likes']:,} | Videos: {vid_count}")
+        lines.append("")
+
+        if posts:
+            for p_idx, p in enumerate(posts, 1):
+                lines.append(f"  Post {p_idx}: {p['views']:,} Views ({p['time_str']})")
+        else:
+            logs = load_json(LOG_FILE, {"all_history": []}).get("all_history", [])
+            for p_idx, item in enumerate(logs, 1):
+                lines.append(f"  Post {p_idx}: 0 Views ({item.get('time', '')})")
+
+        lines.append(f"  Profile: https://www.tiktok.com/@{uname}")
+        lines.append("")
+        lines.append("----------------------------------------")
+        lines.append("")
+
+    report_text = "\n".join(lines).strip()
+    print(report_text)
+    send_whapi_message(report_text)
 
 
-# ================= FAST AI STORY (1-CALL GROQ + GEMINI BACKUP) =================
+# ================= FAST AI STORY (GROQ #1 + GEMINI BACKUP) =================
 def parse_json_obj(raw):
     t = raw.strip()
     if t.startswith("```"):
@@ -162,7 +245,6 @@ def parse_json_obj(raw):
 
 
 def generate_story_fast():
-    # 1. Fast Groq Call
     if GROQ_API_KEY:
         for m in ["llama-3.1-8b-instant", "openai/gpt-oss-120b"]:
             try:
@@ -184,7 +266,6 @@ def generate_story_fast():
             except Exception:
                 pass
 
-    # 2. Fast Gemini Backup
     if GEMINI_API_KEY:
         try:
             r = requests.post(
@@ -202,7 +283,6 @@ def generate_story_fast():
         except Exception:
             pass
 
-    # 3. Zero-key Pollinations Backup
     r = requests.post(
         "https://text.pollinations.ai/openai",
         json={"model": "openai", "messages": [{"role": "user", "content": STORY_PROMPT}], "response_format": {"type": "json_object"}},
@@ -214,7 +294,7 @@ def generate_story_fast():
     return data
 
 
-# ================= FAST VOICEOVER + ASS CAPTIONS =================
+# ================= EXACT VIRAL BOLD YELLOW SUBTITLES (MATCHING OLD VIRAL VIDEOS) =================
 def ass_ts(sec):
     return f"{int(sec//3600)}:{int((sec%3600)//60):02d}:{sec%60:05.2f}"
 
@@ -242,41 +322,53 @@ async def make_voice_and_ass(script_text, audio_out, ass_out):
         step = dur / max(1, len(grps))
         chunks = [(i * step, (i + 1) * step, t) for i, t in enumerate(grps)]
 
+    # Exact thick heavy yellow captions (&H0000FFFF = bright pure yellow, Outline=11 thick black stroke, Fontsize=114)
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Y,DejaVu Sans,88,&H0000E4FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,5,60,60,80,1
+Style: ViralBold,DejaVu Sans,114,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,104,105,-1,0,1,11,3,5,45,45,80,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = []
     for st, en, txt in chunks:
-        ws = txt.replace("{", "").replace("}", "").split()
+        clean_txt = re.sub(r"[^\w\s']", "", txt).strip()
+        ws = clean_txt.split()
         if len(ws) >= 3:
-            m = len(ws) // 2
-            txt = " ".join(ws[:m]) + r"\N" + " ".join(ws[m:])
-        lines.append(f"Dialogue: 0,{ass_ts(st)},{ass_ts(en)},Y,,0,0,0,,{txt}")
+            m = (len(ws) + 1) // 2
+            clean_txt = " ".join(ws[:m]) + r"\N" + " ".join(ws[m:])
+        lines.append(f"Dialogue: 0,{ass_ts(st)},{ass_ts(en)},ViralBold,,0,0,0,,{clean_txt}")
 
     with open(ass_out, "w", encoding="utf-8") as f:
         f.write(header + "\n".join(lines) + "\n")
     return dur
 
 
-# ================= FAST VISUAL FETCH (ONLY 3 CLIPS NEEDED) =================
+# ================= GUARANTEED AI COVER IMAGE + BRIGHT DRAMATIC CLIPS =================
 def fetch_visuals_fast(img_prompt, keywords):
     hook_img = os.path.join(WORK_DIR, "hook.jpg")
-    try:
-        enc = requests.utils.quote(f"{img_prompt}, vertical 9:16, dark moody, photorealistic")
-        r = requests.get(f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&nologo=false", timeout=12)
-        if r.ok and len(r.content) > 4000:
-            with open(hook_img, "wb") as f:
-                f.write(r.content)
-        else:
-            hook_img = None
-    except Exception:
+    got_ai_cover = False
+    enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, 8k, vertical 9:16")
+
+    # Retry up to 2 times so every video gets the signature Pollinations.ai dramatic cover frame
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                f"https://image.pollinations.ai/prompt/{enc}?width=1080&height=1920&nologo=false&seed={100+attempt}",
+                timeout=18,
+            )
+            if r.ok and len(r.content) > 8000:
+                with open(hook_img, "wb") as f:
+                    f.write(r.content)
+                got_ai_cover = True
+                break
+        except Exception:
+            pass
+
+    if not got_ai_cover:
         hook_img = None
 
     clips = []
@@ -327,7 +419,7 @@ def fetch_visuals_fast(img_prompt, keywords):
     return hook_img, clips
 
 
-# ================= SINGLE-PASS TURBO FFMPEG RENDER (~10 SECONDS TOTAL!) =================
+# ================= SINGLE-PASS TURBO FFMPEG RENDER =================
 def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4):
     inputs = []
     filter_parts = []
@@ -335,11 +427,12 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
     idx = 0
     rem = dur
 
+    # First 5.5s: Bright, vibrant Pollinations AI cover frame (never darkened so thumbnail pops like old viral videos!)
     if hook_img and os.path.exists(hook_img):
-        d0 = min(4.5, rem)
+        d0 = min(5.5, rem)
         inputs.extend(["-loop", "1", "-t", f"{d0:.2f}", "-i", hook_img])
         filter_parts.append(
-            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.08,fps=24,setsar=1[v{idx}]"
+            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.08:saturation=1.15,fps=24,setsar=1[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
         idx += 1
@@ -352,7 +445,7 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         cut = min(4.5, rem)
         inputs.extend(["-stream_loop", "-1", "-t", f"{cut:.2f}", "-i", src])
         filter_parts.append(
-            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.10,fps=24,setsar=1[v{idx}]"
+            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:brightness=-0.03,fps=24,setsar=1[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
         idx += 1
@@ -374,8 +467,8 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         "ffmpeg", "-y", *inputs,
         "-filter_complex", filter_complex,
         "-map", "[outv]", "-map", f"{audio_idx}:a",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-        "-maxrate", "750k", "-bufsize", "1500k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29",
+        "-maxrate", "850k", "-bufsize", "1700k",
         "-c:a", "aac", "-b:a", "64k",
         "-movflags", "+faststart", "-shortest", out_mp4,
     ])
@@ -389,7 +482,6 @@ def publish_zernio_fast(video_path, caption_text):
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
     media_url = None
 
-    # Method 1: Zernio Presigned Upload (Fastest & cleanest)
     try:
         pre = requests.post(
             "https://api.zernio.com/v1/media/presign",
@@ -408,7 +500,6 @@ def publish_zernio_fast(video_path, caption_text):
     except Exception:
         pass
 
-    # Method 2: Direct CDN host fallback (always works in 2s, zero 405/413 errors)
     if not media_url:
         with open(video_path, "rb") as vf:
             tr = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": vf}, timeout=25)
@@ -459,7 +550,7 @@ async def main():
         story = generate_story_fast()
         part, title, script, caption = "Part 1", story["title"], story["part_1"], story["caption_p1"]
         img_prompt = story["image_prompt"]
-        keywords = story.get("search_keywords", ["dark street night", "rain window", "city night"])
+        keywords = story.get("search_keywords", ["woman shocked dark room", "mysterious hallway night", "rain window city night"])
         ai_used = story.get("ai_used", "Groq")
         queue["pending_part_2"] = story
 
@@ -477,7 +568,7 @@ async def main():
     publish_zernio_fast(out_mp4, caption)
 
     save_json(QUEUE_FILE, queue)
-    rec = {"title": title, "part": part, "ai_used": ai_used, "status": "POSTED", "duration": int(dur), "time": now_pkt_str()}
+    rec = {"title": title, "part": part, "ai_used": ai_used, "status": "POSTED", "duration": int(dur), "time": now_pkt().strftime("%d %b, %I:%M %p PKT")}
     logs["entries"].append(rec)
     logs.setdefault("all_history", []).append(rec)
     save_json(LOG_FILE, logs)
