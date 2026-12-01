@@ -528,42 +528,64 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
     return out_mp4
 
 
-# ================= ZERNIO TIKTOK PUBLISHER (EXACT ZERNIO V1 SCHEMA) =================
+# ================= ZERNIO TIKTOK PUBLISHER (MULTI-ENDPOINT + LIVE PUBLISH) =================
+def upload_media_to_zernio(video_path, headers):
+    # Try standard Zernio media endpoints in order
+    for ep in [
+        "https://api.zernio.com/v1/media/upload",
+        "https://api.zernio.com/v1/media",
+    ]:
+        try:
+            with open(video_path, "rb") as vf:
+                up = requests.post(
+                    ep,
+                    headers=headers,
+                    files={"file": (os.path.basename(video_path), vf, "video/mp4")},
+                    timeout=60,
+                )
+            print(f"[ZERNIO UPLOAD TRY {ep}] Status: {up.status_code}")
+            if up.ok:
+                up_json = up.json()
+                print(f"[ZERNIO UPLOAD JSON] {json.dumps(up_json)[:300]}")
+                url = (
+                    up_json.get("url")
+                    or up_json.get("media_url")
+                    or up_json.get("fileUrl")
+                    or up_json.get("data", {}).get("url")
+                )
+                if url:
+                    return url
+        except Exception as e:
+            print(f"[ZERNIO UPLOAD WARN {ep}] {e}")
+
+    # Fallback: upload to tmpfiles.org to get a direct public MP4 URL for Zernio
+    print("[ZERNIO FALLBACK] Uploading to temporary CDN host for direct URL...")
+    with open(video_path, "rb") as vf:
+        tr = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": vf}, timeout=60)
+    tr.raise_for_status()
+    raw_url = tr.json()["data"]["url"]
+    direct_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+    print(f"[ZERNIO FALLBACK URL] {direct_url}")
+    return direct_url
+
+
 def publish_via_zernio(video_path, caption_text):
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing in GitHub Secrets!")
 
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
-    print(f"[5/5 ZERNIO 1/2] Uploading MP4 ({size_mb:.2f} MB) to Zernio...")
+    print(f"[5/5 ZERNIO 1/2] Uploading MP4 ({size_mb:.2f} MB)...")
 
-    with open(video_path, "rb") as vf:
-        up = requests.post(
-            "https://api.zernio.com/v1/media/upload",
-            headers=headers,
-            files={"file": (os.path.basename(video_path), vf, "video/mp4")},
-            timeout=60,
-        )
-    if not up.ok:
-        raise RuntimeError(f"Zernio upload failed ({up.status_code}): {up.text[:300]}")
-
-    up_json = up.json()
-    print(f"[ZERNIO UPLOAD RESPONSE] {json.dumps(up_json)[:300]}")
-    media_url = (
-        up_json.get("url")
-        or up_json.get("media_url")
-        or up_json.get("fileUrl")
-        or up_json.get("data", {}).get("url")
-    )
-    if not media_url:
-        raise RuntimeError(f"Could not extract media URL from Zernio upload response: {up_json}")
-
+    media_url = upload_media_to_zernio(video_path, headers)
     print(f"[5/5 ZERNIO 2/2] Publishing NOW to TikTok ID {ZERNIO_TIKTOK_ID}...")
 
-    # Official Zernio v1/posts schema with publishNow=True & TikTok platformSettings
     post_body = {
         "content": caption_text,
+        "caption": caption_text,
         "publishNow": True,
+        "status": "published",
+        "media_url": media_url,
         "mediaItems": [
             {
                 "type": "video",
@@ -590,7 +612,7 @@ def publish_via_zernio(video_path, caption_text):
         json=post_body,
         timeout=45,
     )
-    print(f"[ZERNIO POST RESPONSE ({res.status_code})] {res.text[:400]}")
+    print(f"[ZERNIO POST RESPONSE ({res.status_code})] {res.text[:500]}")
     if not res.ok:
         raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:300]}")
 
