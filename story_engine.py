@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import asyncio
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -180,8 +181,8 @@ async def make_voice_and_ass(script_text, audio_out, ass_out):
                 success = True
                 break
         except Exception as e:
-            print(f"[TTS RETRY {attempt+1}/3] {voice} failed: {e}")
-            await asyncio.sleep(1.5)
+            print(f"[TTS RETRY {attempt+1}/3] {voice}: {e}")
+            await asyncio.sleep(1.0)
 
     if not success:
         raise RuntimeError("Edge-TTS failed after 3 retries")
@@ -204,7 +205,7 @@ PlayResX: 720
 PlayResY: 1280
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: ViralBold,DejaVu Sans,86,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,108,108,-1,0,1,9,3,5,25,25,60,1
+Style: ViralBold,DejaVu Sans,88,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,108,108,-1,0,1,9,3,5,25,25,60,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
@@ -227,7 +228,7 @@ def _dl_cover(img_prompt):
     hook_img = os.path.join(WORK_DIR, "hook.jpg")
     enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, vertical 9:16")
     try:
-        r = requests.get(f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&nologo=false", timeout=9)
+        r = requests.get(f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&nologo=false", timeout=10)
         if r.ok and len(r.content) > 5000:
             with open(hook_img, "wb") as f:
                 f.write(r.content)
@@ -292,7 +293,7 @@ def fetch_visuals_parallel(img_prompt, keywords):
     return hook_img, clips
 
 
-# ================= 4-SECOND SINGLE-PASS 720p FFMPEG RENDER =================
+# ================= SINGLE-PASS TURBO FFMPEG RENDER =================
 def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4):
     inputs = []
     filter_parts = []
@@ -346,7 +347,7 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
     ])
 
 
-# ================= FAST ZERNIO PUBLISH =================
+# ================= FAST ZERNIO PUBLISH + STATUS LOG =================
 def publish_zernio_fast(video_path, caption_text):
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing!")
@@ -380,10 +381,18 @@ def publish_zernio_fast(video_path, caption_text):
         json=post_body,
         timeout=15,
     )
-    print(f"[ZERNIO RESPONSE ({res.status_code})] {res.text[:350]}")
+    print(f"[ZERNIO CREATE ({res.status_code})] {res.text[:350]}")
     if not res.ok:
         raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:250]}")
-    return res.json()
+
+    res_json = res.json()
+    post_id = (res_json.get("post") or res_json).get("_id")
+    if post_id:
+        time.sleep(5)
+        chk = requests.get(f"https://api.zernio.com/v1/posts/{post_id}", headers=headers, timeout=10)
+        if chk.ok:
+            print(f"[ZERNIO STATUS] {chk.text[:400]}")
+    return res_json
 
 
 # ================= MAIN RUNNER =================
