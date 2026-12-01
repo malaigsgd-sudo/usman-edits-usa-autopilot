@@ -142,21 +142,49 @@ def generate_story_fast():
     return data
 
 
-# ================= EXTRA-LARGE VIRAL BOLD YELLOW SUBTITLES =================
+# ================= RESILIENT VOICEOVER + EXTRA-LARGE BOLD YELLOW SUBTITLES =================
 def ass_ts(sec):
     return f"{int(sec//3600)}:{int((sec%3600)//60):02d}:{sec%60:05.2f}"
 
 
+def clean_tts_text(txt):
+    replacements = {
+        "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+        "\u2014": ", ", "\u2013": ", ", "\u2026": "...",
+    }
+    for k, v in replacements.items():
+        txt = txt.replace(k, v)
+    txt = re.sub(r"[^\x20-\x7E]", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
 async def make_voice_and_ass(script_text, audio_out, ass_out):
-    comm = edge_tts.Communicate(script_text, "en-US-AndrewNeural", rate="+6%", pitch="-2Hz")
+    clean_script = clean_tts_text(script_text)
+    voices = ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural"]
     words_ev = []
-    with open(audio_out, "wb") as f:
-        async for ch in comm.stream():
-            if ch["type"] == "audio":
-                f.write(ch["data"])
-            elif ch["type"] == "WordBoundary":
-                st = ch["offset"] / 10_000_000.0
-                words_ev.append((st, st + ch["duration"] / 10_000_000.0, ch["text"]))
+    success = False
+
+    for attempt in range(3):
+        voice = voices[attempt % len(voices)]
+        words_ev = []
+        try:
+            comm = edge_tts.Communicate(clean_script, voice, rate="+6%", pitch="-2Hz")
+            with open(audio_out, "wb") as f:
+                async for ch in comm.stream():
+                    if ch["type"] == "audio":
+                        f.write(ch["data"])
+                    elif ch["type"] == "WordBoundary":
+                        st = ch["offset"] / 10_000_000.0
+                        words_ev.append((st, st + ch["duration"] / 10_000_000.0, ch["text"]))
+            if os.path.exists(audio_out) and os.path.getsize(audio_out) > 5000:
+                success = True
+                break
+        except Exception as e:
+            print(f"[TTS RETRY {attempt+1}/3] {voice} failed: {e}")
+            await asyncio.sleep(1.5)
+
+    if not success:
+        raise RuntimeError("Edge-TTS failed after 3 retries")
 
     dur = get_duration(audio_out)
     chunks = []
@@ -165,12 +193,11 @@ async def make_voice_and_ass(script_text, audio_out, ass_out):
             g = words_ev[i : i + 3]
             chunks.append((g[0][0], max(g[0][0] + 0.25, g[-1][1]), " ".join(x[2] for x in g).upper()))
     else:
-        w = script_text.split()
+        w = clean_script.split()
         grps = [" ".join(w[i : i + 3]).upper() for i in range(0, len(w), 3)]
         step = dur / max(1, len(grps))
         chunks = [(i * step, (i + 1) * step, t) for i, t in enumerate(grps)]
 
-    # Scaled for 720x1280 (Fontsize=86 + Outline=9 = massive thick viral bold yellow captions)
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 720
@@ -195,7 +222,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return dur
 
 
-# ================= PARALLEL VISUAL FETCH (ALL AT ONCE IN ~3 SECONDS!) =================
+# ================= PARALLEL VISUAL FETCH =================
 def _dl_cover(img_prompt):
     hook_img = os.path.join(WORK_DIR, "hook.jpg")
     enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, vertical 9:16")
