@@ -220,7 +220,22 @@ def call_groq_story():
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY not set")
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    candidate_models = ["openai/gpt-oss-120b", "llama-3.1-8b-instant", "qwen/qwen3-32b"]
+
+    candidate_models = ["llama-3.1-8b-instant", "openai/gpt-oss-120b", "qwen/qwen3-32b"]
+    try:
+        m_resp = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
+        if m_resp.ok:
+            available = [
+                m["id"]
+                for m in m_resp.json().get("data", [])
+                if not any(x in m["id"].lower() for x in ["whisper", "guard", "tts", "embed"])
+            ]
+            if available:
+                preferred = [m for m in available if "70b" in m or "llama" in m or "gpt" in m]
+                candidate_models = (preferred + available)[:5]
+    except Exception:
+        pass
+
     last_err = None
     for model_name in candidate_models:
         try:
@@ -443,7 +458,7 @@ def fetch_pexels_and_pixabay_clips(keywords, needed=6):
     return clips
 
 
-# ================= ULTRA-FAST NATIVE FFMPEG ASSEMBLY (< 10MB SIZE-SAFE FOR ZERNIO) =================
+# ================= ULTRA-FAST NATIVE FFMPEG ASSEMBLY (< 3.8 MB FOR ZERNIO 4.5MB LIMIT) =================
 def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_clips, out_mp4):
     seg_files = []
     rem = total_dur
@@ -454,7 +469,7 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
         seg0 = os.path.join(WORK_DIR, f"seg_{seg_idx}.mp4")
         run_cmd([
             "ffmpeg", "-y", "-loop", "1", "-t", f"{d0:.2f}", "-i", hook_img_path,
-            "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.08,fps=30,format=yuv420p",
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.08,fps=24,format=yuv420p",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", seg0,
         ])
         seg_files.append(seg0)
@@ -471,7 +486,7 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
             run_cmd([
                 "ffmpeg", "-y", "-stream_loop", "-1", "-t", f"{cut:.2f}", "-i", src,
                 "-an",
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.10,fps=30,format=yuv420p",
+                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.10,fps=24,format=yuv420p",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", seg_out,
             ])
             seg_files.append(seg_out)
@@ -489,16 +504,16 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
         for sf in seg_files:
             f.write(f"file '{os.path.abspath(sf)}'\n")
 
-    # Size-safe bitrate cap (maxrate 1800k => ~7MB total for 35s video, avoiding Zernio 413 error)
+    # Strict < 3.8 MB target (750k video + 64k audio => ~3.2 MB for 32s video) to pass Vercel 4.5MB payload limit
     ass_escaped = os.path.abspath(ass_path).replace("\\", "/").replace(":", "\\:")
     run_cmd([
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0", "-i", concat_txt,
         "-i", audio_path,
         "-vf", f"ass='{ass_escaped}'",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
-        "-maxrate", "1800k", "-bufsize", "3600k",
-        "-c:a", "aac", "-b:a", "96k",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+        "-maxrate", "750k", "-bufsize", "1500k",
+        "-c:a", "aac", "-b:a", "64k",
         "-movflags", "+faststart",
         "-shortest", out_mp4,
     ])
@@ -507,7 +522,7 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
     return out_mp4
 
 
-# ================= ZERNIO TIKTOK PUBLISHER =================
+# ================= ZERNIO TIKTOK PUBLISHER (PRESIGN + DIRECT FALLBACK) =================
 def publish_via_zernio(video_path, caption_text):
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing in GitHub Secrets!")
@@ -516,18 +531,40 @@ def publish_via_zernio(video_path, caption_text):
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
     print(f"[5/5 ZERNIO 1/2] Uploading MP4 ({size_mb:.2f} MB) to Zernio...")
 
-    with open(video_path, "rb") as vf:
-        up = requests.post(
-            "https://api.zernio.com/v1/media/upload",
-            headers=headers,
-            files={"file": (os.path.basename(video_path), vf, "video/mp4")},
-            timeout=60,
+    media_url = None
+    # Try Zernio presigned upload URL first (bypasses serverless payload cap if supported)
+    try:
+        pre = requests.post(
+            "https://api.zernio.com/v1/media/presign",
+            headers={**headers, "Content-Type": "application/json"},
+            json={"filename": os.path.basename(video_path), "contentType": "video/mp4"},
+            timeout=15,
         )
-    if not up.ok:
-        raise RuntimeError(f"Zernio upload failed ({up.status_code}): {up.text[:250]}")
+        if pre.ok:
+            pj = pre.json()
+            upload_url = pj.get("uploadUrl") or pj.get("upload_url") or pj.get("url")
+            public_url = pj.get("publicUrl") or pj.get("public_url") or pj.get("fileUrl")
+            if upload_url and public_url:
+                with open(video_path, "rb") as vf:
+                    put_r = requests.put(upload_url, data=vf, headers={"Content-Type": "video/mp4"}, timeout=60)
+                if put_r.ok:
+                    media_url = public_url
+    except Exception:
+        pass
 
-    up_json = up.json()
-    media_url = up_json.get("url") or up_json.get("media_url") or up_json.get("data", {}).get("url")
+    if not media_url:
+        with open(video_path, "rb") as vf:
+            up = requests.post(
+                "https://api.zernio.com/v1/media/upload",
+                headers=headers,
+                files={"file": (os.path.basename(video_path), vf, "video/mp4")},
+                timeout=60,
+            )
+        if not up.ok:
+            raise RuntimeError(f"Zernio upload failed ({up.status_code}): {up.text[:250]}")
+        up_json = up.json()
+        media_url = up_json.get("url") or up_json.get("media_url") or up_json.get("data", {}).get("url")
+
     print(f"[5/5 ZERNIO 2/2] Publishing to TikTok ID {ZERNIO_TIKTOK_ID}...")
 
     post_body = {
