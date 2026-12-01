@@ -1,17 +1,14 @@
 import os
 import re
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import requests
 
-# ================= SECRETS & CONFIG =================
 WHAPI_TOKEN = os.environ.get("WHAPI_TOKEN", "").strip()
 WHATSAPP_PHONE = os.environ.get("WHATSAPP_PHONE", "").strip()
-
 ZERNIO_API_KEY = os.environ.get("ZERNIO_API_KEY", "").strip()
 ZERNIO_TIKTOK_ID = os.environ.get("ZERNIO_TIKTOK_ID", "").strip()
-
-# Comma-separated usernames (e.g. "osmaneditsofficial,funnysquadofficial3")
 TIKTOK_USERNAMES = os.environ.get("TIKTOK_USERNAMES", "osmaneditsofficial").strip()
 LOG_FILE = "daily_report_log.json"
 
@@ -36,22 +33,15 @@ def send_whapi_message(text_body):
     if not WHAPI_TOKEN or not WHATSAPP_PHONE:
         print("[WHAPI] Missing WHAPI_TOKEN or WHATSAPP_PHONE")
         return False
-
     clean_phone = "".join(ch for ch in WHATSAPP_PHONE if ch.isdigit())
     try:
         r = requests.post(
             "https://gate.whapi.cloud/messages/text",
-            headers={
-                "Authorization": f"Bearer {WHAPI_TOKEN}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "to": f"{clean_phone}@s.whatsapp.net",
-                "body": text_body,
-            },
-            timeout=20,
+            headers={"Authorization": f"Bearer {WHAPI_TOKEN}", "Content-Type": "application/json"},
+            json={"to": f"{clean_phone}@s.whatsapp.net", "body": text_body},
+            timeout=15,
         )
-        print(f"[WHAPI] Status: {r.status_code} | Response: {r.text[:200]}")
+        print(f"[WHAPI] Status: {r.status_code}")
         return r.ok
     except Exception as e:
         print(f"[WHAPI ERROR] {e}")
@@ -65,16 +55,13 @@ def scrape_tiktok_public_stats(username):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
     }
-    stats = {"followers": 0, "likes": 0, "videos": 0, "posts": []}
+    stats = {"username": uname, "followers": 0, "likes": 0, "videos": 0, "posts": []}
     try:
-        r = requests.get(url, headers=headers, timeout=20)
+        r = requests.get(url, headers=headers, timeout=12)
         if not r.ok:
             return stats
         html = r.text
-        m = re.search(
-            r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
-            html,
-        )
+        m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>', html)
         if m:
             data = json.loads(m.group(1))
             scope = data.get("__DEFAULT_SCOPE__", {})
@@ -83,10 +70,7 @@ def scrape_tiktok_public_stats(username):
             stats["likes"] = int(ustats.get("heartCount", 0))
             stats["videos"] = int(ustats.get("videoCount", 0))
 
-        raw_items = re.findall(
-            r'"id":"(\d{15,22})".*?"createTime":"?(\d{9,12})"?.*?"playCount":(\d+)',
-            html,
-        )
+        raw_items = re.findall(r'"id":"(\d{15,22})".*?"createTime":"?(\d{9,12})"?.*?"playCount":(\d+)', html)
         seen_ids = set()
         extracted = []
         for vid_id, ctime, pcount in raw_items:
@@ -102,7 +86,7 @@ def scrape_tiktok_public_stats(username):
         extracted.sort(key=lambda x: x["ts"])
         stats["posts"] = extracted
     except Exception as e:
-        print(f"[TIKTOK SCRAPE WARN @{uname}] {e}")
+        print(f"[TIKTOK WARN @{uname}] {e}")
     return stats
 
 
@@ -113,7 +97,7 @@ def fetch_zernio_posts_fallback():
         r = requests.get(
             f"https://api.zernio.com/v1/posts?accountId={ZERNIO_TIKTOK_ID}&limit=100",
             headers={"Authorization": f"Bearer {ZERNIO_API_KEY}"},
-            timeout=15,
+            timeout=10,
         )
         if r.ok:
             d = r.json()
@@ -140,23 +124,21 @@ def fetch_zernio_posts_fallback():
 
 def build_and_send_report():
     dt_now = now_pkt()
-    date_line = dt_now.strftime("%d %b %Y (%A)")
-    time_line = dt_now.strftime("%I:%M %p PKT")
+    usernames = [u.strip().lstrip("@") for u in TIKTOK_USERNAMES.split(",") if u.strip()] or ["osmaneditsofficial"]
 
-    usernames = [u.strip().lstrip("@") for u in TIKTOK_USERNAMES.split(",") if u.strip()]
-    if not usernames:
-        usernames = ["osmaneditsofficial"]
+    with ThreadPoolExecutor(max_workers=len(usernames)) as ex:
+        results = list(ex.map(scrape_tiktok_public_stats, usernames))
 
     lines = [
         "TIKTOK UK/USA ANALYTICS REPORT",
-        f"Date: {date_line}",
-        f"Time: {time_line}",
+        f"Date: {dt_now.strftime('%d %b %Y (%A)')}",
+        f"Time: {dt_now.strftime('%I:%M %p PKT')}",
         "========================================",
         "",
     ]
 
-    for idx, uname in enumerate(usernames, 1):
-        st = scrape_tiktok_public_stats(uname)
+    for idx, st in enumerate(results, 1):
+        uname = st["username"]
         posts = st["posts"]
         if not posts and idx == 1:
             posts = fetch_zernio_posts_fallback()
@@ -171,11 +153,8 @@ def build_and_send_report():
                 lines.append(f"  Post {p_idx}: {p['views']:,} Views ({p['time_str']})")
         else:
             logs = load_json(LOG_FILE, {"all_history": []}).get("all_history", [])
-            if logs:
-                for p_idx, item in enumerate(logs, 1):
-                    lines.append(f"  Post {p_idx}: 0 Views ({item.get('time', '')})")
-            else:
-                lines.append("  No public post stats fetched yet.")
+            for p_idx, item in enumerate(logs, 1):
+                lines.append(f"  Post {p_idx}: 0 Views ({item.get('time', '')})")
 
         lines.append(f"  Profile: https://www.tiktok.com/@{uname}")
         lines.append("")
