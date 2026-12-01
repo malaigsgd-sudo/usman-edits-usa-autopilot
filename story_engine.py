@@ -1,28 +1,15 @@
 import os
 import json
 import asyncio
+import subprocess
 from datetime import datetime, timezone, timedelta
 import requests
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance
-
-# Fix for Pillow 10+ compatibility with MoviePy 1.0.3
-if not hasattr(Image, "ANTIALIAS"):
-    Image.ANTIALIAS = Image.Resampling.LANCZOS
-
-import numpy as np
-from moviepy.editor import (
-    VideoFileClip,
-    ImageClip,
-    AudioFileClip,
-    CompositeVideoClip,
-    concatenate_videoclips,
-)
 
 # ================= SECRETS & CONFIG =================
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-PRIMARY_AI = os.environ.get("PRIMARY_AI", "groq").strip().lower()  # Groq is #1 Primary
+PRIMARY_AI = os.environ.get("PRIMARY_AI", "groq").strip().lower()
 
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
@@ -49,7 +36,7 @@ Write an ultra-gripping, realistic, high-retention first-person betrayal/revenge
 
 MANDATORY HOOK & RETENTION RULES (DO NOT VIOLATE):
 1. HOOK FROM THE VERY FIRST WORD (First 15 to 20 seconds = first 48 to 58 words of part_1):
-   - Start mid-action with a jaw-dropping confession, shock, or discovery in the VERY FIRST SENTENCE (e.g., "I found a second phone hidden inside my husband's toolbox at three in the morning...").
+   - Start mid-action with a jaw-dropping confession, shock, or discovery in the VERY FIRST SENTENCE.
    - NEVER use greetings, slow background, or boring intros. Every single sentence in the first 20 seconds must escalate tension so viewers cannot scroll past.
 2. part_1 length: 85 to 95 words total (32 to 36 seconds spoken). End right at the highest point of suspense with: "Follow now because Part 2 drops in ninety minutes."
 3. part_2 length: 85 to 95 words total (32 to 36 seconds spoken). Must start with "Part 2." followed immediately by an intense 15-second hook continuation, deliver a satisfying shocking twist, and end with: "What would you have done? Comment below and follow for tonight's next story."
@@ -91,6 +78,23 @@ def save_json(path, data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
+def run_cmd(cmd):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg error: {res.stderr[-400:]}")
+    return res.stdout
+
+
+def get_media_duration(file_path):
+    out = run_cmd([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file_path,
+    ])
+    return float(out.strip())
+
+
 # ================= WHAPI.CLOUD WHATSAPP REPORT =================
 def send_whapi_message(text_body):
     if not WHAPI_TOKEN or not WHATSAPP_PHONE:
@@ -115,7 +119,6 @@ def send_whapi_message(text_body):
 
 
 def fetch_zernio_all_posts():
-    """Fetches all latest and older TikTok posts + views + timestamps from Zernio API."""
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         return []
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
@@ -125,7 +128,7 @@ def fetch_zernio_all_posts():
     ]
     for url in endpoints:
         try:
-            r = requests.get(url, headers=headers, timeout=25)
+            r = requests.get(url, headers=headers, timeout=20)
             if r.ok:
                 data = r.json()
                 items = data if isinstance(data, list) else (data.get("data") or data.get("posts") or [])
@@ -189,9 +192,8 @@ def send_daily_report():
         else:
             for idx, item in enumerate(reversed(combined[-30:]), 1):
                 icon = "✅" if item.get("status") == "POSTED" else "❌"
-                views_txt = f" | 👁️ Views: {item.get('views', 0)}" if "views" in item else ""
                 lines.append(
-                    f"{idx}. {icon} *{item.get('title')}* ({item.get('part')}){views_txt}\n"
+                    f"{idx}. {icon} *{item.get('title')}* ({item.get('part')})\n"
                     f"   📅 {item.get('time')} | ⏱ {item.get('duration')}s"
                 )
 
@@ -217,27 +219,8 @@ def parse_clean_json(raw_text):
 def call_groq_story():
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY not set")
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     candidate_models = ["openai/gpt-oss-120b", "llama-3.1-8b-instant", "qwen/qwen3-32b"]
-    try:
-        m_resp = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
-        if m_resp.ok:
-            available = [
-                m["id"]
-                for m in m_resp.json().get("data", [])
-                if not any(x in m["id"].lower() for x in ["whisper", "guard", "tts", "embed"])
-            ]
-            if available:
-                preferred = [m for m in available if "70b" in m or "gpt" in m or "llama" in m]
-                candidate_models = (preferred + available)[:5]
-    except Exception:
-        pass
-
     last_err = None
     for model_name in candidate_models:
         try:
@@ -251,7 +234,7 @@ def call_groq_story():
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers=headers,
                 json=payload,
-                timeout=45,
+                timeout=30,
             )
             resp.raise_for_status()
             raw = resp.json()["choices"][0]["message"]["content"]
@@ -267,43 +250,22 @@ def call_groq_story():
 def call_gemini_story():
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY not set")
-
-    candidate_models = ["gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.0-flash"]
-    try:
-        m_resp = requests.get(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
-            timeout=15,
-        )
-        if m_resp.ok:
-            available = [
-                m["name"].replace("models/", "")
-                for m in m_resp.json().get("models", [])
-                if "generateContent" in m.get("supportedGenerationMethods", [])
-                and ("flash" in m["name"] or "pro" in m["name"])
-            ]
-            if available:
-                candidate_models = available[:4]
-    except Exception:
-        pass
-
-    last_err = None
-    for model_name in candidate_models:
+    for model_name in ["gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.0-flash"]:
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
             payload = {
                 "contents": [{"parts": [{"text": STORY_PROMPT}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9},
             }
-            resp = requests.post(url, json=payload, timeout=45)
+            resp = requests.post(url, json=payload, timeout=30)
             resp.raise_for_status()
             raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
             data = parse_clean_json(raw)
             data["ai_used"] = f"Gemini ({model_name})"
             return data
-        except Exception as e:
-            last_err = e
+        except Exception:
             continue
-    raise RuntimeError(f"Gemini models failed: {last_err}")
+    raise RuntimeError("Gemini models failed")
 
 
 def call_pollinations_story():
@@ -314,11 +276,10 @@ def call_pollinations_story():
             "messages": [{"role": "user", "content": STORY_PROMPT}],
             "response_format": {"type": "json_object"},
         },
-        timeout=50,
+        timeout=35,
     )
     resp.raise_for_status()
-    raw = resp.json()["choices"][0]["message"]["content"]
-    data = parse_clean_json(raw)
+    data = parse_clean_json(resp.json()["choices"][0]["message"]["content"])
     data["ai_used"] = "Pollinations-AI"
     return data
 
@@ -333,16 +294,23 @@ def generate_viral_two_part_story():
     for fn in providers:
         try:
             story = fn()
-            print(f"[AI SCRIPT] Generated via {story.get('ai_used')}: {story.get('title')}")
+            print(f"[1/5 AI SCRIPT] Generated via {story.get('ai_used')}: {story.get('title')}")
             return story
         except Exception as e:
-            print(f"[AI FALLBACK] {fn.__name__} failed ({e}), trying next AI...")
+            print(f"[AI FALLBACK] {fn.__name__} failed ({e})")
             last_err = e
     raise RuntimeError(f"All AI providers failed: {last_err}")
 
 
-# ================= VOICEOVER + SYNCED CAPTIONS =================
-async def generate_voice_and_subtitles(script_text, out_audio_path):
+# ================= VOICEOVER + ASS SUBTITLE FILE =================
+def format_ass_time(sec):
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+async def generate_voice_and_ass(script_text, out_audio_path, out_ass_path):
     voice = "en-US-AndrewNeural"
     communicate = edge_tts.Communicate(script_text, voice, rate="+5%", pitch="-2Hz")
 
@@ -356,9 +324,7 @@ async def generate_voice_and_subtitles(script_text, out_audio_path):
                 dur_s = chunk["duration"] / 10_000_000.0
                 word_events.append((start_s, start_s + dur_s, chunk["text"]))
 
-    audio = AudioFileClip(out_audio_path)
-    total_dur = audio.duration
-    audio.close()
+    total_dur = get_media_duration(out_audio_path)
 
     timed_chunks = []
     if word_events:
@@ -375,174 +341,169 @@ async def generate_voice_and_subtitles(script_text, out_audio_path):
         for idx, g in enumerate(groups):
             timed_chunks.append((idx * step, (idx + 1) * step, g))
 
-    return timed_chunks, total_dur
+    ass_header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: ViralYellow,DejaVu Sans,88,&H0000E4FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,5,60,60,80,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events_lines = []
+    for st, en, txt in timed_chunks:
+        clean_txt = txt.replace("{", "").replace("}", "").replace("\n", " ")
+        words = clean_txt.split()
+        if len(words) >= 3:
+            mid = len(words) // 2
+            clean_txt = " ".join(words[:mid]) + r"\N" + " ".join(words[mid:])
+        events_lines.append(
+            f"Dialogue: 0,{format_ass_time(st)},{format_ass_time(en)},ViralYellow,,0,0,0,,{clean_txt}"
+        )
+
+    with open(out_ass_path, "w", encoding="utf-8") as f:
+        f.write(ass_header + "\n".join(events_lines) + "\n")
+
+    print(f"[2/5 VOICE & CAPTIONS] Audio ready ({total_dur:.1f}s)")
+    return total_dur
 
 
 # ================= VISUALS: POLLINATIONS + PEXELS + PIXABAY =================
 def fetch_pollinations_hook_image(image_prompt, out_path):
-    encoded = requests.utils.quote(f"{image_prompt}, vertical 9:16, cinematic lighting, 8k, photorealistic")
+    encoded = requests.utils.quote(f"{image_prompt}, vertical 9:16, cinematic lighting, photorealistic")
     url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=false"
     try:
-        r = requests.get(url, timeout=45)
+        r = requests.get(url, timeout=25)
         if r.ok and len(r.content) > 5000:
             with open(out_path, "wb") as f:
                 f.write(r.content)
-            im = Image.open(out_path).convert("RGB")
-            im = ImageEnhance.Brightness(im).enhance(0.82)
-            im.save(out_path, quality=92)
             return out_path
     except Exception as e:
         print(f"[POLLINATIONS WARN] {e}")
     return None
 
 
-def fetch_pexels_and_pixabay_clips(keywords, needed=7):
+def fetch_pexels_and_pixabay_clips(keywords, needed=6):
     clips = []
     headers = {"Authorization": PEXELS_API_KEY} if PEXELS_API_KEY else {}
 
     for kw in keywords:
         if len(clips) >= needed:
             break
-
         if PEXELS_API_KEY:
             try:
                 r = requests.get(
                     "https://api.pexels.com/videos/search",
                     headers=headers,
-                    params={"query": kw, "orientation": "portrait", "per_page": 4},
-                    timeout=20,
+                    params={"query": kw, "orientation": "portrait", "per_page": 3},
+                    timeout=15,
                 )
                 if r.ok:
                     for v in r.json().get("videos", []):
                         vfiles = v.get("video_files", [])
-                        best = next((f for f in vfiles if f.get("width", 0) >= 720 and f.get("file_type") == "video/mp4"), None)
+                        best = next((f for f in vfiles if 720 <= f.get("width", 0) <= 1080 and f.get("file_type") == "video/mp4"), None)
                         if not best and vfiles:
                             best = vfiles[0]
                         if best and best.get("link"):
                             out_f = os.path.join(WORK_DIR, f"px_{len(clips)}.mp4")
-                            vr = requests.get(best["link"], timeout=40)
+                            vr = requests.get(best["link"], timeout=25)
                             if vr.ok and len(vr.content) > 50000:
                                 with open(out_f, "wb") as f:
                                     f.write(vr.content)
                                 clips.append(out_f)
                                 break
-            except Exception as e:
-                print(f"[PEXELS WARN] {e}")
+            except Exception:
+                pass
 
         if len(clips) < needed and PIXABAY_API_KEY:
             try:
                 r = requests.get(
                     "https://pixabay.com/api/videos/",
-                    params={"key": PIXABAY_API_KEY, "q": kw, "per_page": 4},
-                    timeout=20,
+                    params={"key": PIXABAY_API_KEY, "q": kw, "per_page": 3},
+                    timeout=15,
                 )
                 if r.ok:
                     for hit in r.json().get("hits", []):
                         vurl = hit.get("videos", {}).get("medium", {}).get("url")
                         if vurl:
                             out_f = os.path.join(WORK_DIR, f"pb_{len(clips)}.mp4")
-                            vr = requests.get(vurl, timeout=40)
+                            vr = requests.get(vurl, timeout=25)
                             if vr.ok and len(vr.content) > 50000:
                                 with open(out_f, "wb") as f:
                                     f.write(vr.content)
                                 clips.append(out_f)
                                 break
-            except Exception as e:
-                print(f"[PIXABAY WARN] {e}")
+            except Exception:
+                pass
 
+    print(f"[3/5 VISUALS] Downloaded {len(clips)} stock clips")
     return clips
 
 
-# ================= VIRAL YELLOW BOLD SUBTITLE RENDERER =================
-def render_yellow_caption_png(text_str):
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    font = None
-    for fp in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]:
-        if os.path.exists(fp):
-            font = ImageFont.truetype(fp, 94)
-            break
-    if not font:
-        font = ImageFont.load_default()
-
-    words = text_str.split()
-    if len(words) >= 3:
-        mid = len(words) // 2
-        lines = [" ".join(words[:mid]), " ".join(words[mid:])]
-    else:
-        lines = [text_str]
-
-    y = int(H * 0.44)
-    for line in lines:
-        bbox = draw.textbbox((0, 0), line, font=font)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        x = (W - tw) // 2
-
-        for dx in range(-7, 8, 2):
-            for dy in range(-7, 8, 2):
-                draw.text((x + dx, y + dy), line, font=font, fill=(0, 0, 0, 255))
-        draw.text((x, y), line, font=font, fill=(255, 228, 0, 255))
-        y += th + 24
-
-    return np.array(img)
-
-
-def assemble_video(audio_path, timed_chunks, total_dur, hook_img_path, stock_clips, out_mp4):
-    visual_segments = []
+# ================= ULTRA-FAST NATIVE FFMPEG ASSEMBLY (< 10MB SIZE-SAFE FOR ZERNIO) =================
+def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_clips, out_mp4):
+    seg_files = []
     rem = total_dur
+    seg_idx = 0
 
     if hook_img_path and os.path.exists(hook_img_path):
         d0 = min(4.5, rem)
-        ic = (
-            ImageClip(hook_img_path)
-            .resize((W, H))
-            .resize(lambda t: 1.0 + 0.03 * t)
-            .set_position("center")
-            .set_duration(d0)
-        )
-        visual_segments.append(ic)
+        seg0 = os.path.join(WORK_DIR, f"seg_{seg_idx}.mp4")
+        run_cmd([
+            "ffmpeg", "-y", "-loop", "1", "-t", f"{d0:.2f}", "-i", hook_img_path,
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.08,fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", seg0,
+        ])
+        seg_files.append(seg0)
+        seg_idx += 1
         rem -= d0
 
-    idx = 0
-    while rem > 0.15 and stock_clips:
-        clip_file = stock_clips[idx % len(stock_clips)]
-        idx += 1
+    clip_cursor = 0
+    while rem > 0.2 and stock_clips:
+        src = stock_clips[clip_cursor % len(stock_clips)]
+        clip_cursor += 1
+        cut = min(3.3, rem)
+        seg_out = os.path.join(WORK_DIR, f"seg_{seg_idx}.mp4")
         try:
-            vc = VideoFileClip(clip_file).without_audio()
-            vc = vc.resize(height=H)
-            if vc.w < W:
-                vc = vc.resize(width=W)
-            vc = vc.crop(x_center=vc.w / 2, y_center=vc.h / 2, width=W, height=H)
-            vc = vc.fl_image(lambda frame: (frame * 0.80).astype("uint8"))
-            cut = min(3.2, vc.duration, rem)
-            visual_segments.append(vc.subclip(0, cut))
+            run_cmd([
+                "ffmpeg", "-y", "-stream_loop", "-1", "-t", f"{cut:.2f}", "-i", src,
+                "-an",
+                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=brightness=-0.10,fps=30,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", seg_out,
+            ])
+            seg_files.append(seg_out)
+            seg_idx += 1
             rem -= cut
         except Exception:
-            if idx > len(stock_clips) * 3:
+            if clip_cursor > len(stock_clips) * 2:
                 break
 
-    if not visual_segments:
-        raise RuntimeError("No stock clips or AI image loaded to assemble video!")
+    if not seg_files:
+        raise RuntimeError("No video segments created!")
 
-    bg = concatenate_videoclips(visual_segments, method="compose").set_duration(total_dur)
+    concat_txt = os.path.join(WORK_DIR, "concat.txt")
+    with open(concat_txt, "w", encoding="utf-8") as f:
+        for sf in seg_files:
+            f.write(f"file '{os.path.abspath(sf)}'\n")
 
-    layers = [bg]
-    for st, en, txt in timed_chunks:
-        dur = max(0.2, en - st)
-        arr = render_yellow_caption_png(txt)
-        layers.append(ImageClip(arr).set_start(st).set_duration(dur))
-
-    audio = AudioFileClip(audio_path)
-    final = CompositeVideoClip(layers, size=(W, H)).set_audio(audio).set_duration(total_dur)
-    final.write_videofile(out_mp4, fps=30, codec="libx264", audio_codec="aac", threads=4, logger=None)
-
-    audio.close()
-    final.close()
+    # Size-safe bitrate cap (maxrate 1800k => ~7MB total for 35s video, avoiding Zernio 413 error)
+    ass_escaped = os.path.abspath(ass_path).replace("\\", "/").replace(":", "\\:")
+    run_cmd([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0", "-i", concat_txt,
+        "-i", audio_path,
+        "-vf", f"ass='{ass_escaped}'",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+        "-maxrate", "1800k", "-bufsize", "3600k",
+        "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart",
+        "-shortest", out_mp4,
+    ])
+    size_mb = os.path.getsize(out_mp4) / (1024 * 1024)
+    print(f"[4/5 RENDER COMPLETE] Built {out_mp4} ({size_mb:.2f} MB) in fast native FFmpeg!")
     return out_mp4
 
 
@@ -552,17 +513,22 @@ def publish_via_zernio(video_path, caption_text):
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing in GitHub Secrets!")
 
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
+    size_mb = os.path.getsize(video_path) / (1024 * 1024)
+    print(f"[5/5 ZERNIO 1/2] Uploading MP4 ({size_mb:.2f} MB) to Zernio...")
 
     with open(video_path, "rb") as vf:
         up = requests.post(
             "https://api.zernio.com/v1/media/upload",
             headers=headers,
             files={"file": (os.path.basename(video_path), vf, "video/mp4")},
-            timeout=90,
+            timeout=60,
         )
-    up.raise_for_status()
+    if not up.ok:
+        raise RuntimeError(f"Zernio upload failed ({up.status_code}): {up.text[:250]}")
+
     up_json = up.json()
     media_url = up_json.get("url") or up_json.get("media_url") or up_json.get("data", {}).get("url")
+    print(f"[5/5 ZERNIO 2/2] Publishing to TikTok ID {ZERNIO_TIKTOK_ID}...")
 
     post_body = {
         "account_id": ZERNIO_TIKTOK_ID,
@@ -575,10 +541,12 @@ def publish_via_zernio(video_path, caption_text):
         "https://api.zernio.com/v1/posts",
         headers={**headers, "Content-Type": "application/json"},
         json=post_body,
-        timeout=60,
+        timeout=45,
     )
-    res.raise_for_status()
-    print(f"[ZERNIO] Posted successfully to TikTok ID {ZERNIO_TIKTOK_ID}!")
+    if not res.ok:
+        raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:250]}")
+
+    print(f"[ZERNIO SUCCESS] Published to TikTok ({ZERNIO_TIKTOK_ID})!")
     return res.json()
 
 
@@ -612,14 +580,15 @@ async def run_scheduled_slot():
     print(f"[SLOT START] {now_pkt_str()} | {title} — {part_label} (via {ai_used})")
 
     audio_f = os.path.join(WORK_DIR, "voice.mp3")
+    ass_f = os.path.join(WORK_DIR, "captions.ass")
     hook_img_f = os.path.join(WORK_DIR, "hook.jpg")
     out_mp4 = os.path.join(WORK_DIR, "final_episode.mp4")
 
     try:
-        chunks, dur = await generate_voice_and_subtitles(script, audio_f)
+        dur = await generate_voice_and_ass(script, audio_f, ass_f)
         hook_img = fetch_pollinations_hook_image(img_prompt, hook_img_f)
-        stocks = fetch_pexels_and_pixabay_clips(keywords, needed=7)
-        assemble_video(audio_f, chunks, dur, hook_img, stocks, out_mp4)
+        stocks = fetch_pexels_and_pixabay_clips(keywords, needed=6)
+        assemble_video_ffmpeg(audio_f, ass_f, dur, hook_img, stocks, out_mp4)
         publish_via_zernio(out_mp4, caption)
 
         save_json(QUEUE_FILE, queue)
