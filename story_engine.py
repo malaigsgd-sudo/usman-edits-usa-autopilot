@@ -15,9 +15,9 @@ from moviepy.editor import (
 )
 
 # ================= SECRETS & CONFIG =================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-PRIMARY_AI = os.environ.get("PRIMARY_AI", "gemini").strip().lower()  # 'gemini' or 'groq'
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+PRIMARY_AI = os.environ.get("PRIMARY_AI", "groq").strip().lower()  # Groq is #1 Primary
 
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
@@ -39,19 +39,21 @@ os.makedirs(WORK_DIR, exist_ok=True)
 PKT = timezone(timedelta(hours=5))
 
 STORY_PROMPT = """
-You are a viral TikTok storytelling scriptwriter targeting a USA audience.
-Write a gripping, realistic, high-retention first-person drama/betrayal/mystery story split into Part 1 and Part 2.
+You are an elite viral TikTok storytelling scriptwriter for a USA audience.
+Write an ultra-gripping, realistic, high-retention first-person betrayal/revenge/secret story split into Part 1 and Part 2.
 
-CRITICAL RETENTION RULES (MUST FOLLOW):
-1. FIRST 15 TO 20 SECONDS HOOK (First 45 to 55 words of part_1): Immediately drop the viewer into a shocking moment or secret discovery so nobody scrolls away. No slow intros!
-2. part_1 length: 85 to 95 words total (approx 32-36 seconds spoken). Build unbearable tension and end right at the peak cliffhanger with: "Follow now because Part 2 drops in ninety minutes."
-3. part_2 length: 85 to 95 words total (approx 32-36 seconds spoken). Must start with "Part 2." followed immediately by a 15-second hook continuation, reveal the shocking twist/justice, and end with: "What would you have done? Comment below and follow for tonight's next story."
-4. Clean natural spoken English only (no stage directions, no brackets, no emojis inside part_1 or part_2).
+MANDATORY HOOK & RETENTION RULES (DO NOT VIOLATE):
+1. HOOK FROM THE VERY FIRST WORD (First 15 to 20 seconds = first 48 to 58 words of part_1):
+   - Start mid-action with a jaw-dropping confession, shock, or discovery in the VERY FIRST SENTENCE (e.g., "I found a second phone hidden inside my husband's toolbox at three in the morning...").
+   - NEVER use greetings, slow background, or boring intros. Every single sentence in the first 20 seconds must escalate tension so viewers cannot scroll past.
+2. part_1 length: 85 to 95 words total (32 to 36 seconds spoken). End right at the highest point of suspense with: "Follow now because Part 2 drops in ninety minutes."
+3. part_2 length: 85 to 95 words total (32 to 36 seconds spoken). Must start with "Part 2." followed immediately by an intense 15-second hook continuation, deliver a satisfying shocking twist, and end with: "What would you have done? Comment below and follow for tonight's next story."
+4. Clean natural spoken English only (no brackets, no emojis, no sound-effect tags inside part_1 or part_2).
 
 Return ONLY valid JSON with these exact keys:
 {
   "title": "Short 4-word dramatic title",
-  "image_prompt": "Dark moody cinematic scene matching the hook, vertical 9:16, dramatic shadows, photorealistic, no text",
+  "image_prompt": "Dark moody cinematic scene matching the exact opening hook, vertical 9:16, dramatic shadows, photorealistic, no text",
   "search_keywords": ["keyword 1", "keyword 2", "keyword 3", "keyword 4", "keyword 5", "keyword 6"],
   "part_1": "Full spoken script for Part 1...",
   "part_2": "Full spoken script for Part 2...",
@@ -61,8 +63,12 @@ Return ONLY valid JSON with these exact keys:
 """
 
 
+def now_pkt():
+    return datetime.now(PKT)
+
+
 def now_pkt_str():
-    return datetime.now(PKT).strftime("%Y-%m-%d %I:%M %p PKT")
+    return now_pkt().strftime("%Y-%m-%d (%A) %I:%M %p PKT")
 
 
 def load_json(path, default):
@@ -103,77 +109,222 @@ def send_whapi_message(text_body):
         return False
 
 
+def fetch_zernio_all_posts():
+    """Fetches all latest and older TikTok posts + views + timestamps from Zernio API."""
+    if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
+        return []
+    headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
+    endpoints = [
+        f"https://api.zernio.com/v1/posts?account_id={ZERNIO_TIKTOK_ID}&limit=100",
+        f"https://api.zernio.com/v1/accounts/{ZERNIO_TIKTOK_ID}/posts?limit=100",
+    ]
+    for url in endpoints:
+        try:
+            r = requests.get(url, headers=headers, timeout=25)
+            if r.ok:
+                data = r.json()
+                items = data if isinstance(data, list) else (data.get("data") or data.get("posts") or [])
+                if items:
+                    return items
+        except Exception:
+            continue
+    return []
+
+
+def format_iso_to_pkt(iso_str):
+    if not iso_str:
+        return "Unknown Date/Time"
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone(PKT)
+        return dt.strftime("%d %b %Y (%a) — %I:%M %p PKT")
+    except Exception:
+        return str(iso_str)
+
+
 def send_daily_report():
-    logs = load_json(LOG_FILE, {"entries": []})
-    entries = logs.get("entries", [])
+    logs = load_json(LOG_FILE, {"entries": [], "all_history": []})
+    tonight_entries = logs.get("entries", [])
+    history_entries = logs.get("all_history", [])
+    zernio_posts = fetch_zernio_all_posts()
 
-    header = f"📊 *USMAN EDITS OFFICIAL — DAILY REPORT*\n🕒 {now_pkt_str()}\n━━━━━━━━━━━━━━━━━━━━\n"
-    if not entries:
-        body = "Is cycle mein koi video log record nahi hui.\n"
-    else:
-        ok_cnt = sum(1 for e in entries if e.get("status") == "POSTED")
-        fail_cnt = len(entries) - ok_cnt
-        lines = [
-            f"✅ *Total Posted:* {ok_cnt}",
-            f"❌ *Failed:* {fail_cnt}",
-            "━━━━━━━━━━━━━━━━━━━━",
-        ]
-        for idx, item in enumerate(entries, 1):
-            icon = "✅" if item.get("status") == "POSTED" else "❌"
-            lines.append(
-                f"{idx}. {icon} *{item.get('title')}* ({item.get('part')}) [{item.get('ai_used', 'AI')}]\n"
-                f"   ⏰ {item.get('time')} | ⏱ {item.get('duration')}s"
+    lines = [
+        "📊 *USMAN EDITS OFFICIAL — FULL TIKTOK ANALYTICS REPORT*",
+        f"🕒 Generated: {now_pkt_str()}",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    if zernio_posts:
+        total_views = 0
+        post_lines = []
+        for idx, p in enumerate(zernio_posts, 1):
+            metrics = p.get("metrics") or p.get("analytics") or {}
+            views = int(metrics.get("views") or p.get("views") or p.get("view_count") or 0)
+            total_views += views
+            cap = (p.get("caption") or p.get("title") or "Untitled Post").split("#")[0].strip()[:42]
+            raw_dt = p.get("published_at") or p.get("created_at") or p.get("scheduled_at") or ""
+            dt_pkt = format_iso_to_pkt(raw_dt)
+            post_lines.append(
+                f"{idx}. 🎬 *{cap}*\n"
+                f"   👁️ Views: *{views:,}* | 📅 {dt_pkt}"
             )
-            if item.get("error"):
-                lines.append(f"   ⚠️ {item.get('error')[:80]}")
-        body = "\n".join(lines)
 
-    footer = "\n━━━━━━━━━━━━━━━━━━━━\n🚀 Next cycle starts tonight at 6:00 PM PKT."
-    if send_whapi_message(header + body + footer):
-        save_json(LOG_FILE, {"entries": []})
+        lines.append(f"📦 *Total TikTok Posts:* {len(zernio_posts)}")
+        lines.append(f"🔥 *Total Combined Views:* {total_views:,}")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append("*ALL POSTS (LATEST TO OLDEST):*")
+        lines.extend(post_lines[:35])
+    else:
+        # Fallback to complete local history + tonight's log if Zernio analytics endpoint returns empty
+        combined = history_entries if history_entries else tonight_entries
+        ok_list = [e for e in combined if e.get("status") == "POSTED"]
+        lines.append(f"📦 *Total Recorded Posts:* {len(ok_list)}")
+        lines.append(f"🌙 *Tonight's Runs:* {len(tonight_entries)}")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        if not combined:
+            lines.append("Abhi tak koi post record nahi hui.")
+        else:
+            for idx, item in enumerate(reversed(combined[-30:]), 1):
+                icon = "✅" if item.get("status") == "POSTED" else "❌"
+                views_txt = f" | 👁️ Views: {item.get('views', 0)}" if "views" in item else ""
+                lines.append(
+                    f"{idx}. {icon} *{item.get('title')}* ({item.get('part')}){views_txt}\n"
+                    f"   📅 {item.get('time')} | ⏱ {item.get('duration')}s"
+                )
+
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("🚀 Next USA Peak Cycle: Tonight 6:00 PM PKT")
+
+    if send_whapi_message("\n".join(lines)):
+        logs["entries"] = []
+        save_json(LOG_FILE, logs)
 
 
-# ================= DUAL AI ENGINE: GEMINI + GROQ FALLBACK =================
-def call_gemini_story():
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY not set")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [{"text": STORY_PROMPT}]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9},
-    }
-    resp = requests.post(url, json=payload, timeout=45)
-    resp.raise_for_status()
-    raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    data = json.loads(raw)
-    data["ai_used"] = "Gemini"
-    return data
+# ================= TRIPLE AI ENGINE: GROQ #1 + GEMINI + POLLINATIONS =================
+def parse_clean_json(raw_text):
+    txt = raw_text.strip()
+    if txt.startswith("```"):
+        parts = txt.split("```")
+        txt = parts[1] if len(parts) > 1 else txt
+        if txt.startswith("json"):
+            txt = txt[4:]
+    return json.loads(txt.strip())
 
 
 def call_groq_story():
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY not set")
-    url = "https://api.groq.com/openai/v1/chat/completions"
+
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": "llama-3.3-70b-versatile",
-        "messages": [{"role": "user", "content": STORY_PROMPT}],
-        "response_format": {"type": "json_object"},
-        "temperature": 0.9,
-    }
-    resp = requests.post(url, headers=headers, json=payload, timeout=45)
+
+    candidate_models = ["llama-3.1-8b-instant", "openai/gpt-oss-120b", "qwen/qwen3-32b"]
+    try:
+        m_resp = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
+        if m_resp.ok:
+            available = [
+                m["id"]
+                for m in m_resp.json().get("data", [])
+                if not any(x in m["id"].lower() for x in ["whisper", "guard", "tts", "embed"])
+            ]
+            if available:
+                preferred = [m for m in available if "70b" in m or "llama" in m or "gpt" in m]
+                candidate_models = (preferred + available)[:5]
+    except Exception:
+        pass
+
+    last_err = None
+    for model_name in candidate_models:
+        try:
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": STORY_PROMPT}],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.92,
+            }
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=45,
+            )
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"]
+            data = parse_clean_json(raw)
+            data["ai_used"] = f"Groq ({model_name})"
+            return data
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"Groq models failed: {last_err}")
+
+
+def call_gemini_story():
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY not set")
+
+    candidate_models = ["gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.0-flash"]
+    try:
+        m_resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+            timeout=15,
+        )
+        if m_resp.ok:
+            available = [
+                m["name"].replace("models/", "")
+                for m in m_resp.json().get("models", [])
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+                and ("flash" in m["name"] or "pro" in m["name"])
+            ]
+            if available:
+                candidate_models = available[:4]
+    except Exception:
+        pass
+
+    last_err = None
+    for model_name in candidate_models:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            payload = {
+                "contents": [{"parts": [{"text": STORY_PROMPT}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9},
+            }
+            resp = requests.post(url, json=payload, timeout=45)
+            resp.raise_for_status()
+            raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            data = parse_clean_json(raw)
+            data["ai_used"] = f"Gemini ({model_name})"
+            return data
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"Gemini models failed: {last_err}")
+
+
+def call_pollinations_story():
+    resp = requests.post(
+        "https://text.pollinations.ai/openai",
+        json={
+            "model": "openai",
+            "messages": [{"role": "user", "content": STORY_PROMPT}],
+            "response_format": {"type": "json_object"},
+        },
+        timeout=50,
+    )
     resp.raise_for_status()
     raw = resp.json()["choices"][0]["message"]["content"]
-    data = json.loads(raw)
-    data["ai_used"] = "Groq"
+    data = parse_clean_json(raw)
+    data["ai_used"] = "Pollinations-AI"
     return data
 
 
 def generate_viral_two_part_story():
-    providers = [call_groq_story, call_gemini_story] if PRIMARY_AI == "groq" else [call_gemini_story, call_groq_story]
+    providers = (
+        [call_groq_story, call_gemini_story, call_pollinations_story]
+        if PRIMARY_AI == "groq"
+        else [call_gemini_story, call_groq_story, call_pollinations_story]
+    )
     last_err = None
     for fn in providers:
         try:
@@ -181,9 +332,9 @@ def generate_viral_two_part_story():
             print(f"[AI SCRIPT] Generated via {story.get('ai_used')}: {story.get('title')}")
             return story
         except Exception as e:
-            print(f"[AI FALLBACK] {fn.__name__} failed ({e}), trying backup AI...")
+            print(f"[AI FALLBACK] {fn.__name__} failed ({e}), trying next AI...")
             last_err = e
-    raise RuntimeError(f"Both Gemini and Groq failed to generate story: {last_err}")
+    raise RuntimeError(f"All AI providers failed: {last_err}")
 
 
 # ================= VOICEOVER + SYNCED CAPTIONS =================
@@ -232,7 +383,6 @@ def fetch_pollinations_hook_image(image_prompt, out_path):
         if r.ok and len(r.content) > 5000:
             with open(out_path, "wb") as f:
                 f.write(r.content)
-            # Slightly darken image (80% brightness) so yellow captions pop cleanly
             im = Image.open(out_path).convert("RGB")
             im = ImageEnhance.Brightness(im).enhance(0.82)
             im.save(out_path, quality=92)
@@ -342,7 +492,6 @@ def assemble_video(audio_path, timed_chunks, total_dur, hook_img_path, stock_cli
     visual_segments = []
     rem = total_dur
 
-    # Opening 4.5s dramatic AI hook image with subtle zoom-in motion
     if hook_img_path and os.path.exists(hook_img_path):
         d0 = min(4.5, rem)
         ic = (
@@ -365,7 +514,6 @@ def assemble_video(audio_path, timed_chunks, total_dur, hook_img_path, stock_cli
             if vc.w < W:
                 vc = vc.resize(width=W)
             vc = vc.crop(x_center=vc.w / 2, y_center=vc.h / 2, width=W, height=H)
-            # Subtle 20% darken so yellow captions stand out clearly
             vc = vc.fl_image(lambda frame: (frame * 0.80).astype("uint8"))
             cut = min(3.2, vc.duration, rem)
             visual_segments.append(vc.subclip(0, cut))
@@ -433,7 +581,7 @@ def publish_via_zernio(video_path, caption_text):
 # ================= 1.5-HOUR SEQUENTIAL RUNNER =================
 async def run_scheduled_slot():
     queue = load_json(QUEUE_FILE, {"pending_part_2": None, "story_counter": 0})
-    logs = load_json(LOG_FILE, {"entries": []})
+    logs = load_json(LOG_FILE, {"entries": [], "all_history": []})
 
     if queue.get("pending_part_2"):
         job = queue["pending_part_2"]
@@ -443,7 +591,7 @@ async def run_scheduled_slot():
         caption = job["caption_p2"]
         img_prompt = job["image_prompt"]
         keywords = job["search_keywords"]
-        ai_used = job.get("ai_used", "AI")
+        ai_used = job.get("ai_used", "Groq")
         queue["pending_part_2"] = None
     else:
         story = generate_viral_two_part_story()
@@ -454,7 +602,7 @@ async def run_scheduled_slot():
         caption = story["caption_p1"]
         img_prompt = story["image_prompt"]
         keywords = story.get("search_keywords", ["dark street night", "rain window", "stressed man"])
-        ai_used = story.get("ai_used", "AI")
+        ai_used = story.get("ai_used", "Groq")
         queue["pending_part_2"] = story
 
     print(f"[SLOT START] {now_pkt_str()} | {title} — {part_label} (via {ai_used})")
@@ -471,19 +619,21 @@ async def run_scheduled_slot():
         publish_via_zernio(out_mp4, caption)
 
         save_json(QUEUE_FILE, queue)
-        logs["entries"].append({
+        record = {
             "title": title,
             "part": part_label,
             "ai_used": ai_used,
             "status": "POSTED",
             "duration": int(dur),
             "time": now_pkt_str(),
-        })
+        }
+        logs["entries"].append(record)
+        logs.setdefault("all_history", []).append(record)
         save_json(LOG_FILE, logs)
         print(f"[DONE] {title} ({part_label}) posted & queue updated!")
 
     except Exception as e:
-        logs["entries"].append({
+        err_rec = {
             "title": title,
             "part": part_label,
             "ai_used": ai_used,
@@ -491,7 +641,9 @@ async def run_scheduled_slot():
             "duration": 0,
             "time": now_pkt_str(),
             "error": str(e),
-        })
+        }
+        logs["entries"].append(err_rec)
+        logs.setdefault("all_history", []).append(err_rec)
         save_json(LOG_FILE, logs)
         raise
 
