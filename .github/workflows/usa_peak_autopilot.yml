@@ -13,26 +13,16 @@ on:
         default: 'upload'
   schedule:
     # Exact 1.5-hour intervals from 6:00 PM PKT (13:00 UTC) to 6:00 AM PKT (01:00 UTC):
-    # 6:00 PM PKT = 13:00 UTC -> Story 1 Part 1
-    - cron: '0 13 * * *'
-    # 7:30 PM PKT = 14:30 UTC -> Story 1 Part 2
-    - cron: '30 14 * * *'
-    # 9:00 PM PKT = 16:00 UTC -> Story 2 Part 1
-    - cron: '0 16 * * *'
-    # 10:30 PM PKT = 17:30 UTC -> Story 2 Part 2
-    - cron: '30 17 * * *'
-    # 12:00 AM PKT = 19:00 UTC -> Story 3 Part 1
-    - cron: '0 19 * * *'
-    # 1:30 AM PKT = 20:30 UTC -> Story 3 Part 2
-    - cron: '30 20 * * *'
-    # 3:00 AM PKT = 22:00 UTC -> Story 4 Part 1
-    - cron: '0 22 * * *'
-    # 4:30 AM PKT = 23:30 UTC -> Story 4 Part 2
-    - cron: '30 23 * * *'
-    # 6:00 AM PKT = 01:00 UTC -> Story 5 Part 1
-    - cron: '0 1 * * *'
-    # 6:15 AM PKT = 01:15 UTC -> Daily Whapi WhatsApp Report
-    - cron: '15 1 * * *'
+    - cron: '0 13 * * *'    # 6:00 PM PKT
+    - cron: '30 14 * * *'   # 7:30 PM PKT
+    - cron: '0 16 * * *'    # 9:00 PM PKT
+    - cron: '30 17 * * *'   # 10:30 PM PKT
+    - cron: '0 19 * * *'    # 12:00 AM PKT
+    - cron: '30 20 * * *'   # 1:30 AM PKT
+    - cron: '0 22 * * *'    # 3:00 AM PKT
+    - cron: '30 23 * * *'   # 4:30 AM PKT
+    - cron: '0 1 * * *'     # 6:00 AM PKT
+    - cron: '15 1 * * *'    # 6:15 AM PKT -> Daily Whapi WhatsApp Report
 
 jobs:
   autopilot:
@@ -64,6 +54,7 @@ jobs:
       - name: Run Engine (Upload or 6:15 AM Whapi Report)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
