@@ -5,6 +5,11 @@ from datetime import datetime, timezone, timedelta
 import requests
 import edge_tts
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+
+# Fix for Pillow 10+ compatibility with MoviePy 1.0.3
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.Resampling.LANCZOS
+
 import numpy as np
 from moviepy.editor import (
     VideoFileClip,
@@ -174,7 +179,6 @@ def send_daily_report():
         lines.append("*ALL POSTS (LATEST TO OLDEST):*")
         lines.extend(post_lines[:35])
     else:
-        # Fallback to complete local history + tonight's log if Zernio analytics endpoint returns empty
         combined = history_entries if history_entries else tonight_entries
         ok_list = [e for e in combined if e.get("status") == "POSTED"]
         lines.append(f"📦 *Total Recorded Posts:* {len(ok_list)}")
@@ -219,7 +223,7 @@ def call_groq_story():
         "Content-Type": "application/json",
     }
 
-    candidate_models = ["llama-3.1-8b-instant", "openai/gpt-oss-120b", "qwen/qwen3-32b"]
+    candidate_models = ["openai/gpt-oss-120b", "llama-3.1-8b-instant", "qwen/qwen3-32b"]
     try:
         m_resp = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
         if m_resp.ok:
@@ -229,7 +233,7 @@ def call_groq_story():
                 if not any(x in m["id"].lower() for x in ["whisper", "guard", "tts", "embed"])
             ]
             if available:
-                preferred = [m for m in available if "70b" in m or "llama" in m or "gpt" in m]
+                preferred = [m for m in available if "70b" in m or "gpt" in m or "llama" in m]
                 candidate_models = (preferred + available)[:5]
     except Exception:
         pass
