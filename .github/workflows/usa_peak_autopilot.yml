@@ -1,0 +1,74 @@
+name: USA Peak Hours Autopilot (6 PM - 6 AM PKT) + 6:15 AM Whapi Report
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: 'Select Mode: upload (Posts next Part 1 or Part 2) OR report (Sends Whapi WhatsApp Report)'
+        required: true
+        type: choice
+        options:
+          - upload
+          - report
+        default: 'upload'
+  schedule:
+    # Exact 1.5-hour intervals from 6:00 PM PKT (13:00 UTC) to 6:00 AM PKT (01:00 UTC):
+    # 6:00 PM PKT = 13:00 UTC -> Story 1 Part 1
+    - cron: '0 13 * * *'
+    # 7:30 PM PKT = 14:30 UTC -> Story 1 Part 2
+    - cron: '30 14 * * *'
+    # 9:00 PM PKT = 16:00 UTC -> Story 2 Part 1
+    - cron: '0 16 * * *'
+    # 10:30 PM PKT = 17:30 UTC -> Story 2 Part 2
+    - cron: '30 17 * * *'
+    # 12:00 AM PKT = 19:00 UTC -> Story 3 Part 1
+    - cron: '0 19 * * *'
+    # 1:30 AM PKT = 20:30 UTC -> Story 3 Part 2
+    - cron: '30 20 * * *'
+    # 3:00 AM PKT = 22:00 UTC -> Story 4 Part 1
+    - cron: '0 22 * * *'
+    # 4:30 AM PKT = 23:30 UTC -> Story 4 Part 2
+    - cron: '30 23 * * *'
+    # 6:00 AM PKT = 01:00 UTC -> Story 5 Part 1
+    - cron: '0 1 * * *'
+    # 6:15 AM PKT = 01:15 UTC -> Daily Whapi WhatsApp Report
+    - cron: '15 1 * * *'
+
+jobs:
+  autopilot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Restore Queue & Daily Log Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            story_queue.json
+            daily_report_log.json
+          key: usman-edits-state-${{ github.run_id }}
+          restore-keys: |
+            usman-edits-state-
+
+      - name: Install FFmpeg & Fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Engine (Upload or 6:15 AM Whapi Report)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
+          ZERNIO_TIKTOK_ID: ${{ secrets.ZERNIO_TIKTOK_ID }}
+          WHAPI_TOKEN: ${{ secrets.WHAPI_TOKEN }}
+          WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+          RUN_MODE: ${{ github.event.inputs.run_mode || (github.event.schedule == '15 1 * * *' && 'report' || 'upload') }}
+        run: python story_engine.py
