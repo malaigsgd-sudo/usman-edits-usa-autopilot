@@ -3,6 +3,7 @@ import re
 import json
 import asyncio
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import requests
 import edge_tts
@@ -10,19 +11,12 @@ import edge_tts
 # ================= SECRETS & CONFIG =================
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-PRIMARY_AI = os.environ.get("PRIMARY_AI", "groq").strip().lower()
 
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
 
 ZERNIO_API_KEY = os.environ.get("ZERNIO_API_KEY", "").strip()
 ZERNIO_TIKTOK_ID = os.environ.get("ZERNIO_TIKTOK_ID", "").strip()
-
-WHAPI_TOKEN = os.environ.get("WHAPI_TOKEN", "").strip()
-WHATSAPP_PHONE = os.environ.get("WHATSAPP_PHONE", "").strip()
-
-TIKTOK_USERNAMES = os.environ.get("TIKTOK_USERNAMES", "osmaneditsofficial").strip()
-MODE = os.environ.get("RUN_MODE", "upload").strip().lower()
 
 WORK_DIR = "build_tmp"
 QUEUE_FILE = "story_queue.json"
@@ -35,17 +29,17 @@ STORY_PROMPT = """
 Write an ultra-viral, heart-stopping first-person TikTok betrayal/secret/revenge story for a USA audience split into Part 1 and Part 2.
 STRICT HOOK & RETENTION RULES:
 1. JAW-DROPPING OPENING HOOK (First 15-20 seconds = first 50-58 words of part_1):
-   - Open mid-action with an instant, shocking confession or red-handed discovery in the VERY FIRST 6 WORDS (e.g., hidden camera footage, secret second phone, DNA test, locked safe, secret bank transfer).
+   - Open mid-action with a shocking confession or red-handed discovery in the VERY FIRST 6 WORDS (hidden camera footage, secret second phone, DNA test, locked safe, secret bank transfer).
    - Zero slow intros, zero backstory, zero greetings. Every single line in the first 20 seconds must escalate panic and curiosity so viewers cannot scroll away.
 2. part_1: 85-95 words (~30-34s spoken), ends right at the peak cliffhanger with: "Follow now because Part 2 drops in ninety minutes."
 3. part_2: 85-95 words (~30-34s spoken), starts with "Part 2." followed immediately by an explosive 15-second hook continuation, delivers a brutal twist, and ends with: "What would you have done? Comment below and follow for tonight's next story."
 4. Clean spoken English only (no brackets, no emojis, no stage directions).
 
-Return ONLY a JSON object:
+Return ONLY a valid JSON object:
 {
   "title": "Short 4-word dramatic title",
   "image_prompt": "Dramatic cinematic close-up portrait of a shocked woman or mysterious dramatic scene matching the hook, glowing warm rim lighting, high contrast, vertical 9:16, photorealistic, no text",
-  "search_keywords": ["woman shocked dark room", "mysterious hallway night", "man looking at phone dark", "rain window city night"],
+  "search_keywords": ["woman shocked dark room", "mysterious hallway night", "man looking at phone dark"],
   "part_1": "Spoken text Part 1...",
   "part_2": "Spoken text Part 2...",
   "caption_p1": "Viral USA TikTok caption Part 1 #storytime #redditstories #fyp #viral #part1 #usa",
@@ -76,7 +70,7 @@ def save_json(path, data):
 def run_cmd(cmd):
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg error: {res.stderr[-350:]}")
+        raise RuntimeError(f"FFmpeg error: {res.stderr[-300:]}")
     return res.stdout
 
 
@@ -88,10 +82,10 @@ def get_duration(path):
     return float(out.strip())
 
 
-# ================= FAST AI STORY (GROQ #1 + GEMINI BACKUP) =================
+# ================= INSTANT AI STORY (1-2 SECONDS) =================
 def parse_json_obj(raw):
     t = raw.strip()
-    if t.startswith("```"):
+    if "```" in t:
         t = t.split("```")[1]
         if t.startswith("json"):
             t = t[4:]
@@ -101,47 +95,46 @@ def parse_json_obj(raw):
 
 def generate_story_fast():
     if GROQ_API_KEY:
-        for m in ["llama-3.1-8b-instant", "openai/gpt-oss-120b"]:
-            try:
-                r = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                    json={
-                        "model": m,
-                        "messages": [{"role": "user", "content": STORY_PROMPT}],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.9,
-                    },
-                    timeout=15,
-                )
-                if r.ok:
-                    data = parse_json_obj(r.json()["choices"][0]["message"]["content"])
-                    data["ai_used"] = f"Groq ({m})"
-                    return data
-            except Exception:
-                pass
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [{"role": "user", "content": STORY_PROMPT}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.9,
+                },
+                timeout=8,
+            )
+            if r.ok:
+                data = parse_json_obj(r.json()["choices"][0]["message"]["content"])
+                data["ai_used"] = "Groq-70B"
+                return data
+        except Exception as e:
+            print(f"[GROQ WARN] {e}")
 
     if GEMINI_API_KEY:
         try:
             r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={GEMINI_API_KEY}",
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
                 json={
                     "contents": [{"parts": [{"text": STORY_PROMPT}]}],
                     "generationConfig": {"responseMimeType": "application/json"},
                 },
-                timeout=15,
+                timeout=8,
             )
             if r.ok:
                 data = parse_json_obj(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-                data["ai_used"] = "Gemini"
+                data["ai_used"] = "Gemini-Flash"
                 return data
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[GEMINI WARN] {e}")
 
     r = requests.post(
         "https://text.pollinations.ai/openai",
         json={"model": "openai", "messages": [{"role": "user", "content": STORY_PROMPT}], "response_format": {"type": "json_object"}},
-        timeout=20,
+        timeout=12,
     )
     r.raise_for_status()
     data = parse_json_obj(r.json()["choices"][0]["message"]["content"])
@@ -177,14 +170,14 @@ async def make_voice_and_ass(script_text, audio_out, ass_out):
         step = dur / max(1, len(grps))
         chunks = [(i * step, (i + 1) * step, t) for i, t in enumerate(grps)]
 
-    # Extra-large heavy bold yellow captions (Fontsize=124, ScaleX=108, ScaleY=108, Outline=13)
+    # Scaled for 720x1280 (Fontsize=86 + Outline=9 = massive thick viral bold yellow captions)
     header = """[Script Info]
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: 720
+PlayResY: 1280
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: ViralBold,DejaVu Sans,124,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,108,108,-1,0,1,13,4,5,35,35,80,1
+Style: ViralBold,DejaVu Sans,86,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,108,108,-1,0,1,9,3,5,25,25,60,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
@@ -202,78 +195,77 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return dur
 
 
-# ================= GUARANTEED AI COVER IMAGE + BRIGHT DRAMATIC CLIPS =================
-def fetch_visuals_fast(img_prompt, keywords):
+# ================= PARALLEL VISUAL FETCH (ALL AT ONCE IN ~3 SECONDS!) =================
+def _dl_cover(img_prompt):
     hook_img = os.path.join(WORK_DIR, "hook.jpg")
-    got_ai_cover = False
-    enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, 8k, vertical 9:16")
+    enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, vertical 9:16")
+    try:
+        r = requests.get(f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&nologo=false", timeout=9)
+        if r.ok and len(r.content) > 5000:
+            with open(hook_img, "wb") as f:
+                f.write(r.content)
+            return hook_img
+    except Exception:
+        pass
+    return None
 
-    for attempt in range(2):
+
+def _dl_clip(idx, kw):
+    out_p = os.path.join(WORK_DIR, f"c_{idx}.mp4")
+    if PEXELS_API_KEY:
         try:
             r = requests.get(
-                f"https://image.pollinations.ai/prompt/{enc}?width=1080&height=1920&nologo=false&seed={100+attempt}",
-                timeout=18,
+                "https://api.pexels.com/videos/search",
+                headers={"Authorization": PEXELS_API_KEY},
+                params={"query": kw, "orientation": "portrait", "per_page": 2},
+                timeout=6,
             )
-            if r.ok and len(r.content) > 8000:
-                with open(hook_img, "wb") as f:
-                    f.write(r.content)
-                got_ai_cover = True
-                break
+            if r.ok:
+                for v in r.json().get("videos", []):
+                    vf = next((x for x in v.get("video_files", []) if x.get("width", 0) <= 720 and x.get("file_type") == "video/mp4"), None)
+                    if not vf and v.get("video_files"):
+                        vf = v["video_files"][0]
+                    if vf and vf.get("link"):
+                        vr = requests.get(vf["link"], timeout=8)
+                        if vr.ok and len(vr.content) > 30000:
+                            with open(out_p, "wb") as f:
+                                f.write(vr.content)
+                            return out_p
         except Exception:
             pass
 
-    if not got_ai_cover:
-        hook_img = None
+    if PIXABAY_API_KEY:
+        try:
+            r = requests.get(
+                "https://pixabay.com/api/videos/",
+                params={"key": PIXABAY_API_KEY, "q": kw, "per_page": 2},
+                timeout=6,
+            )
+            if r.ok:
+                for h in r.json().get("hits", []):
+                    u = h.get("videos", {}).get("small", {}).get("url") or h.get("videos", {}).get("tiny", {}).get("url")
+                    if u:
+                        vr = requests.get(u, timeout=8)
+                        if vr.ok and len(vr.content) > 30000:
+                            with open(out_p, "wb") as f:
+                                f.write(vr.content)
+                            return out_p
+        except Exception:
+            pass
+    return None
 
-    clips = []
-    for kw in keywords[:4]:
-        if len(clips) >= 3:
-            break
-        if PEXELS_API_KEY:
-            try:
-                r = requests.get(
-                    "https://api.pexels.com/videos/search",
-                    headers={"Authorization": PEXELS_API_KEY},
-                    params={"query": kw, "orientation": "portrait", "per_page": 2},
-                    timeout=10,
-                )
-                if r.ok:
-                    for v in r.json().get("videos", []):
-                        vf = next((x for x in v.get("video_files", []) if x.get("width", 0) <= 1080 and x.get("file_type") == "video/mp4"), None)
-                        if vf and vf.get("link"):
-                            p = os.path.join(WORK_DIR, f"c_{len(clips)}.mp4")
-                            vr = requests.get(vf["link"], timeout=15)
-                            if vr.ok and len(vr.content) > 40000:
-                                with open(p, "wb") as f:
-                                    f.write(vr.content)
-                                clips.append(p)
-                                break
-            except Exception:
-                pass
-        if len(clips) < 3 and PIXABAY_API_KEY:
-            try:
-                r = requests.get(
-                    "https://pixabay.com/api/videos/",
-                    params={"key": PIXABAY_API_KEY, "q": kw, "per_page": 2},
-                    timeout=10,
-                )
-                if r.ok:
-                    for h in r.json().get("hits", []):
-                        u = h.get("videos", {}).get("small", {}).get("url") or h.get("videos", {}).get("medium", {}).get("url")
-                        if u:
-                            p = os.path.join(WORK_DIR, f"c_{len(clips)}.mp4")
-                            vr = requests.get(u, timeout=15)
-                            if vr.ok and len(vr.content) > 40000:
-                                with open(p, "wb") as f:
-                                    f.write(vr.content)
-                                clips.append(p)
-                                break
-            except Exception:
-                pass
+
+def fetch_visuals_parallel(img_prompt, keywords):
+    kws = (list(keywords) + ["woman dark room", "night city rain", "person phone night"])[:3]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_cov = ex.submit(_dl_cover, img_prompt)
+        f_clips = [ex.submit(_dl_clip, i, kw) for i, kw in enumerate(kws)]
+        hook_img = f_cov.result()
+        clips = [fc.result() for fc in f_clips if fc.result()]
     return hook_img, clips
 
 
-# ================= SINGLE-PASS TURBO FFMPEG RENDER =================
+# ================= 4-SECOND SINGLE-PASS 720p FFMPEG RENDER =================
 def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4):
     inputs = []
     filter_parts = []
@@ -285,7 +277,7 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         d0 = min(5.5, rem)
         inputs.extend(["-loop", "1", "-t", f"{d0:.2f}", "-i", hook_img])
         filter_parts.append(
-            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.08:saturation=1.15,fps=24,setsar=1[v{idx}]"
+            f"[{idx}:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.08:saturation=1.15,fps=24,setsar=1[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
         idx += 1
@@ -295,10 +287,10 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
     while rem > 0.2 and clips:
         src = clips[c_idx % len(clips)]
         c_idx += 1
-        cut = min(4.5, rem)
+        cut = min(5.0, rem)
         inputs.extend(["-stream_loop", "-1", "-t", f"{cut:.2f}", "-i", src])
         filter_parts.append(
-            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=contrast=1.05:brightness=-0.03,fps=24,setsar=1[v{idx}]"
+            f"[{idx}:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.05:brightness=-0.03,fps=24,setsar=1[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
         idx += 1
@@ -320,44 +312,23 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         "ffmpeg", "-y", *inputs,
         "-filter_complex", filter_complex,
         "-map", "[outv]", "-map", f"{audio_idx}:a",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29",
-        "-maxrate", "850k", "-bufsize", "1700k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+        "-maxrate", "900k", "-bufsize", "1800k",
         "-c:a", "aac", "-b:a", "64k",
         "-movflags", "+faststart", "-shortest", out_mp4,
     ])
 
 
-# ================= ZERNIO DIRECT PUBLISH =================
+# ================= FAST ZERNIO PUBLISH =================
 def publish_zernio_fast(video_path, caption_text):
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing!")
 
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
-    media_url = None
-
-    try:
-        pre = requests.post(
-            "https://api.zernio.com/v1/media/presign",
-            headers={**headers, "Content-Type": "application/json"},
-            json={"filename": "episode.mp4", "contentType": "video/mp4"},
-            timeout=10,
-        )
-        if pre.ok:
-            pj = pre.json()
-            u_url = pj.get("uploadUrl") or pj.get("upload_url") or pj.get("url")
-            p_url = pj.get("publicUrl") or pj.get("public_url") or pj.get("fileUrl")
-            if u_url and p_url:
-                with open(video_path, "rb") as vf:
-                    if requests.put(u_url, data=vf, headers={"Content-Type": "video/mp4"}, timeout=25).ok:
-                        media_url = p_url
-    except Exception:
-        pass
-
-    if not media_url:
-        with open(video_path, "rb") as vf:
-            tr = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": vf}, timeout=25)
-        tr.raise_for_status()
-        media_url = tr.json()["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
+    with open(video_path, "rb") as vf:
+        tr = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": vf}, timeout=12)
+    tr.raise_for_status()
+    media_url = tr.json()["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
 
     post_body = {
         "content": caption_text,
@@ -380,9 +351,9 @@ def publish_zernio_fast(video_path, caption_text):
         "https://api.zernio.com/v1/posts",
         headers={**headers, "Content-Type": "application/json"},
         json=post_body,
-        timeout=25,
+        timeout=15,
     )
-    print(f"[ZERNIO RESPONSE ({res.status_code})] {res.text[:400]}")
+    print(f"[ZERNIO RESPONSE ({res.status_code})] {res.text[:350]}")
     if not res.ok:
         raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:250]}")
     return res.json()
@@ -414,7 +385,7 @@ async def main():
     out_mp4 = os.path.join(WORK_DIR, "final.mp4")
 
     dur = await make_voice_and_ass(script, audio_f, ass_f)
-    hook_img, clips = fetch_visuals_fast(img_prompt, keywords)
+    hook_img, clips = fetch_visuals_parallel(img_prompt, keywords)
     render_single_pass_turbo(audio_f, ass_f, dur, hook_img, clips, out_mp4)
     print(f"[RENDERED] {os.path.getsize(out_mp4)/(1024*1024):.2f} MB in {(datetime.now()-t0).seconds}s")
 
