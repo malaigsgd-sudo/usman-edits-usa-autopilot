@@ -1,13 +1,10 @@
 import os
-import sys
 import json
-import time
-import random
 import asyncio
 from datetime import datetime, timezone, timedelta
 import requests
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 import numpy as np
 from moviepy.editor import (
     VideoFileClip,
@@ -19,14 +16,19 @@ from moviepy.editor import (
 
 # ================= SECRETS & CONFIG =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+PRIMARY_AI = os.environ.get("PRIMARY_AI", "gemini").strip().lower()  # 'gemini' or 'groq'
+
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+
 ZERNIO_API_KEY = os.environ.get("ZERNIO_API_KEY", "").strip()
 ZERNIO_TIKTOK_ID = os.environ.get("ZERNIO_TIKTOK_ID", "").strip()
-WHAPI_TOKEN = os.environ.get("WHAPI_TOKEN", "").strip()
-WHATSAPP_PHONE = os.environ.get("WHATSAPP_PHONE", "").strip()  # e.g. 923001234567
 
-MODE = os.environ.get("RUN_MODE", "upload").strip().lower()  # 'upload' or 'report'
+WHAPI_TOKEN = os.environ.get("WHAPI_TOKEN", "").strip()
+WHATSAPP_PHONE = os.environ.get("WHATSAPP_PHONE", "").strip()
+
+MODE = os.environ.get("RUN_MODE", "upload").strip().lower()
 
 W, H = 1080, 1920
 WORK_DIR = "build_tmp"
@@ -35,6 +37,28 @@ LOG_FILE = "daily_report_log.json"
 os.makedirs(WORK_DIR, exist_ok=True)
 
 PKT = timezone(timedelta(hours=5))
+
+STORY_PROMPT = """
+You are a viral TikTok storytelling scriptwriter targeting a USA audience.
+Write a gripping, realistic, high-retention first-person drama/betrayal/mystery story split into Part 1 and Part 2.
+
+CRITICAL RETENTION RULES (MUST FOLLOW):
+1. FIRST 15 TO 20 SECONDS HOOK (First 45 to 55 words of part_1): Immediately drop the viewer into a shocking moment or secret discovery so nobody scrolls away. No slow intros!
+2. part_1 length: 85 to 95 words total (approx 32-36 seconds spoken). Build unbearable tension and end right at the peak cliffhanger with: "Follow now because Part 2 drops in ninety minutes."
+3. part_2 length: 85 to 95 words total (approx 32-36 seconds spoken). Must start with "Part 2." followed immediately by a 15-second hook continuation, reveal the shocking twist/justice, and end with: "What would you have done? Comment below and follow for tonight's next story."
+4. Clean natural spoken English only (no stage directions, no brackets, no emojis inside part_1 or part_2).
+
+Return ONLY valid JSON with these exact keys:
+{
+  "title": "Short 4-word dramatic title",
+  "image_prompt": "Dark moody cinematic scene matching the hook, vertical 9:16, dramatic shadows, photorealistic, no text",
+  "search_keywords": ["keyword 1", "keyword 2", "keyword 3", "keyword 4", "keyword 5", "keyword 6"],
+  "part_1": "Full spoken script for Part 1...",
+  "part_2": "Full spoken script for Part 2...",
+  "caption_p1": "Viral USA TikTok caption for Part 1 with #storytime #redditstories #fyp #viral #part1 #usa",
+  "caption_p2": "Viral USA TikTok caption for Part 2 with #storytime #redditstories #fyp #viral #part2 #usa"
+}
+"""
 
 
 def now_pkt_str():
@@ -59,50 +83,45 @@ def save_json(path, data):
 # ================= WHAPI.CLOUD WHATSAPP REPORT =================
 def send_whapi_message(text_body):
     if not WHAPI_TOKEN or not WHATSAPP_PHONE:
-        print("[WHAPI] WHAPI_TOKEN ya WHATSAPP_PHONE missing hai; report skip ho gayi.")
+        print("[WHAPI] WHAPI_TOKEN ya WHATSAPP_PHONE missing hai; report skip.")
         return False
 
     clean_phone = "".join(ch for ch in WHATSAPP_PHONE if ch.isdigit())
-    to_jid = f"{clean_phone}@s.whatsapp.net"
-
     url = "https://gate.whapi.cloud/messages/text"
     headers = {
         "Authorization": f"Bearer {WHAPI_TOKEN}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    payload = {
-        "to": to_jid,
-        "body": text_body,
-    }
+    payload = {"to": f"{clean_phone}@s.whatsapp.net", "body": text_body}
     try:
         r = requests.post(url, headers=headers, json=payload, timeout=25)
-        print(f"[WHAPI] Status: {r.status_code} | Response: {r.text[:150]}")
+        print(f"[WHAPI] Status: {r.status_code}")
         return r.ok
     except Exception as e:
         print(f"[WHAPI ERROR] {e}")
         return False
 
 
-def send_daily_615am_report():
+def send_daily_report():
     logs = load_json(LOG_FILE, {"entries": []})
     entries = logs.get("entries", [])
 
     header = f"📊 *USMAN EDITS OFFICIAL — DAILY REPORT*\n🕒 {now_pkt_str()}\n━━━━━━━━━━━━━━━━━━━━\n"
     if not entries:
-        body = "Aaj raat (6 PM – 6 AM) koi video log record nahi hui.\n"
+        body = "Is cycle mein koi video log record nahi hui.\n"
     else:
-        success_cnt = sum(1 for e in entries if e.get("status") == "POSTED")
-        fail_cnt = len(entries) - success_cnt
+        ok_cnt = sum(1 for e in entries if e.get("status") == "POSTED")
+        fail_cnt = len(entries) - ok_cnt
         lines = [
-            f"✅ *Total Posted:* {success_cnt}",
+            f"✅ *Total Posted:* {ok_cnt}",
             f"❌ *Failed:* {fail_cnt}",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
         for idx, item in enumerate(entries, 1):
             icon = "✅" if item.get("status") == "POSTED" else "❌"
             lines.append(
-                f"{idx}. {icon} *{item.get('title')}* ({item.get('part')})\n"
+                f"{idx}. {icon} *{item.get('title')}* ({item.get('part')}) [{item.get('ai_used', 'AI')}]\n"
                 f"   ⏰ {item.get('time')} | ⏱ {item.get('duration')}s"
             )
             if item.get("error"):
@@ -110,52 +129,65 @@ def send_daily_615am_report():
         body = "\n".join(lines)
 
     footer = "\n━━━━━━━━━━━━━━━━━━━━\n🚀 Next cycle starts tonight at 6:00 PM PKT."
-    sent = send_whapi_message(header + body + footer)
-    if sent:
+    if send_whapi_message(header + body + footer):
         save_json(LOG_FILE, {"entries": []})
 
 
-# ================= GEMINI VIRAL 2-PART STORY GENERATOR =================
-def generate_viral_two_part_story():
+# ================= DUAL AI ENGINE: GEMINI + GROQ FALLBACK =================
+def call_gemini_story():
     if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY missing in GitHub Secrets!")
-
-    prompt = """
-    You are a viral TikTok storytelling scriptwriter targeting a USA audience.
-    Write a gripping, realistic, high-retention first-person drama/betrayal/mystery story split into Part 1 and Part 2.
-
-    CRITICAL RETENTION RULES (MUST FOLLOW):
-    1. FIRST 15 TO 20 SECONDS HOOK (First 45 to 55 words of part_1): Must immediately drop the viewer into an intense, shocking moment or secret discovery so nobody scrolls away. No slow intros!
-    2. part_1 length: 85 to 95 words total (approx 32-36 seconds spoken). Build unbearable tension and end right at the peak cliffhanger with: "Follow now because Part 2 drops in ninety minutes."
-    3. part_2 length: 85 to 95 words total (approx 32-36 seconds spoken). Must start with "Part 2." followed immediately by a 15-second hook continuation, then reveal the shocking twist/justice, and end with: "What would you have done? Comment below and follow for tonight's next story."
-    4. Write in clean, natural spoken English (no stage directions, no brackets, no emojis inside script text).
-
-    Return ONLY valid JSON with these exact keys:
-    {
-      "title": "Short 4-word dramatic title",
-      "image_prompt": "Dark moody cinematic scene matching the hook, vertical 9:16, dramatic shadows, photorealistic, no text",
-      "search_keywords": ["keyword 1", "keyword 2", "keyword 3", "keyword 4", "keyword 5", "keyword 6"],
-      "part_1": "Full spoken script for Part 1...",
-      "part_2": "Full spoken script for Part 2...",
-      "caption_p1": "Viral USA TikTok caption for Part 1 with #storytime #redditstories #fyp #viral #part1 #usa",
-      "caption_p2": "Viral USA TikTok caption for Part 2 with #storytime #redditstories #fyp #viral #part2 #usa"
-    }
-    """
-
+        raise RuntimeError("GEMINI_API_KEY not set")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"parts": [{"text": STORY_PROMPT}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9},
     }
-    resp = requests.post(url, json=payload, timeout=50)
+    resp = requests.post(url, json=payload, timeout=45)
     resp.raise_for_status()
     raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(raw)
+    data = json.loads(raw)
+    data["ai_used"] = "Gemini"
+    return data
 
 
-# ================= EXACT VOICEOVER + WORD TIMING =================
+def call_groq_story():
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY not set")
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": [{"role": "user", "content": STORY_PROMPT}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.9,
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=45)
+    resp.raise_for_status()
+    raw = resp.json()["choices"][0]["message"]["content"]
+    data = json.loads(raw)
+    data["ai_used"] = "Groq"
+    return data
+
+
+def generate_viral_two_part_story():
+    providers = [call_groq_story, call_gemini_story] if PRIMARY_AI == "groq" else [call_gemini_story, call_groq_story]
+    last_err = None
+    for fn in providers:
+        try:
+            story = fn()
+            print(f"[AI SCRIPT] Generated via {story.get('ai_used')}: {story.get('title')}")
+            return story
+        except Exception as e:
+            print(f"[AI FALLBACK] {fn.__name__} failed ({e}), trying backup AI...")
+            last_err = e
+    raise RuntimeError(f"Both Gemini and Groq failed to generate story: {last_err}")
+
+
+# ================= VOICEOVER + SYNCED CAPTIONS =================
 async def generate_voice_and_subtitles(script_text, out_audio_path):
-    # Deep, engaging viral storytelling voice matching your reference video
     voice = "en-US-AndrewNeural"
     communicate = edge_tts.Communicate(script_text, voice, rate="+5%", pitch="-2Hz")
 
@@ -173,7 +205,6 @@ async def generate_voice_and_subtitles(script_text, out_audio_path):
     total_dur = audio.duration
     audio.close()
 
-    # Group into 3-word punchy yellow captions synced to actual voice timing
     timed_chunks = []
     if word_events:
         for i in range(0, len(word_events), 3):
@@ -201,6 +232,10 @@ def fetch_pollinations_hook_image(image_prompt, out_path):
         if r.ok and len(r.content) > 5000:
             with open(out_path, "wb") as f:
                 f.write(r.content)
+            # Slightly darken image (80% brightness) so yellow captions pop cleanly
+            im = Image.open(out_path).convert("RGB")
+            im = ImageEnhance.Brightness(im).enhance(0.82)
+            im.save(out_path, quality=92)
             return out_path
     except Exception as e:
         print(f"[POLLINATIONS WARN] {e}")
@@ -215,7 +250,6 @@ def fetch_pexels_and_pixabay_clips(keywords, needed=7):
         if len(clips) >= needed:
             break
 
-        # 1. Try Pexels Portrait Video
         if PEXELS_API_KEY:
             try:
                 r = requests.get(
@@ -241,7 +275,6 @@ def fetch_pexels_and_pixabay_clips(keywords, needed=7):
             except Exception as e:
                 print(f"[PEXELS WARN] {e}")
 
-        # 2. Try Pixabay Video
         if len(clips) < needed and PIXABAY_API_KEY:
             try:
                 r = requests.get(
@@ -296,11 +329,9 @@ def render_yellow_caption_png(text_str):
         th = bbox[3] - bbox[1]
         x = (W - tw) // 2
 
-        # Heavy black border
         for dx in range(-7, 8, 2):
             for dy in range(-7, 8, 2):
                 draw.text((x + dx, y + dy), line, font=font, fill=(0, 0, 0, 255))
-        # Viral bright yellow text
         draw.text((x, y), line, font=font, fill=(255, 228, 0, 255))
         y += th + 24
 
@@ -311,10 +342,16 @@ def assemble_video(audio_path, timed_chunks, total_dur, hook_img_path, stock_cli
     visual_segments = []
     rem = total_dur
 
-    # Opening 4.5s dramatic AI hook image (with pollinations watermark intact like reference)
+    # Opening 4.5s dramatic AI hook image with subtle zoom-in motion
     if hook_img_path and os.path.exists(hook_img_path):
         d0 = min(4.5, rem)
-        ic = ImageClip(hook_img_path).resize((W, H)).set_duration(d0)
+        ic = (
+            ImageClip(hook_img_path)
+            .resize((W, H))
+            .resize(lambda t: 1.0 + 0.03 * t)
+            .set_position("center")
+            .set_duration(d0)
+        )
         visual_segments.append(ic)
         rem -= d0
 
@@ -328,6 +365,8 @@ def assemble_video(audio_path, timed_chunks, total_dur, hook_img_path, stock_cli
             if vc.w < W:
                 vc = vc.resize(width=W)
             vc = vc.crop(x_center=vc.w / 2, y_center=vc.h / 2, width=W, height=H)
+            # Subtle 20% darken so yellow captions stand out clearly
+            vc = vc.fl_image(lambda frame: (frame * 0.80).astype("uint8"))
             cut = min(3.2, vc.duration, rem)
             visual_segments.append(vc.subclip(0, cut))
             rem -= cut
@@ -396,7 +435,6 @@ async def run_scheduled_slot():
     queue = load_json(QUEUE_FILE, {"pending_part_2": None, "story_counter": 0})
     logs = load_json(LOG_FILE, {"entries": []})
 
-    # Decide whether this 1.5-hour slot posts Part 2 (from previous slot) or creates a new Story Part 1
     if queue.get("pending_part_2"):
         job = queue["pending_part_2"]
         part_label = "Part 2"
@@ -405,7 +443,7 @@ async def run_scheduled_slot():
         caption = job["caption_p2"]
         img_prompt = job["image_prompt"]
         keywords = job["search_keywords"]
-        # Clear pending Part 2 so next slot starts a fresh Story Part 1
+        ai_used = job.get("ai_used", "AI")
         queue["pending_part_2"] = None
     else:
         story = generate_viral_two_part_story()
@@ -416,10 +454,10 @@ async def run_scheduled_slot():
         caption = story["caption_p1"]
         img_prompt = story["image_prompt"]
         keywords = story.get("search_keywords", ["dark street night", "rain window", "stressed man"])
-        # Save Part 2 for the exact 1.5-hour follow-up slot
+        ai_used = story.get("ai_used", "AI")
         queue["pending_part_2"] = story
 
-    print(f"[SLOT START] {now_pkt_str()} | {title} — {part_label}")
+    print(f"[SLOT START] {now_pkt_str()} | {title} — {part_label} (via {ai_used})")
 
     audio_f = os.path.join(WORK_DIR, "voice.mp3")
     hook_img_f = os.path.join(WORK_DIR, "hook.jpg")
@@ -436,6 +474,7 @@ async def run_scheduled_slot():
         logs["entries"].append({
             "title": title,
             "part": part_label,
+            "ai_used": ai_used,
             "status": "POSTED",
             "duration": int(dur),
             "time": now_pkt_str(),
@@ -447,6 +486,7 @@ async def run_scheduled_slot():
         logs["entries"].append({
             "title": title,
             "part": part_label,
+            "ai_used": ai_used,
             "status": "FAILED",
             "duration": 0,
             "time": now_pkt_str(),
@@ -458,6 +498,6 @@ async def run_scheduled_slot():
 
 if __name__ == "__main__":
     if MODE == "report":
-        send_daily_615am_report()
+        send_daily_report()
     else:
         asyncio.run(run_scheduled_slot())
