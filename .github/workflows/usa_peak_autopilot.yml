@@ -1,39 +1,55 @@
-name: USA Peak Hours Autopilot (6 PM - 6 AM PKT) + 6:15 AM Whapi Report
+name: USA Peak TikTok Autopilot & Daily Report
 
 on:
+  schedule:
+    # USA Peak Window in PKT (UTC+5): 6:00 PM PKT to 4:30 AM PKT (every 1.5 hours = 8 slots)
+    - cron: '0 13 * * *'   # 06:00 PM PKT (Part 1)
+    - cron: '30 14 * * *'  # 07:30 PM PKT (Part 2)
+    - cron: '0 16 * * *'   # 09:00 PM PKT (Part 1)
+    - cron: '30 17 * * *'  # 10:30 PM PKT (Part 2)
+    - cron: '0 19 * * *'   # 12:00 AM PKT (Part 1)
+    - cron: '30 20 * * *'  # 01:30 AM PKT (Part 2)
+    - cron: '0 22 * * *'   # 03:00 AM PKT (Part 1)
+    - cron: '30 23 * * *'  # 04:30 AM PKT (Part 2)
+    # Daily WhatsApp Analytics Report at 6:15 AM PKT (01:15 UTC)
+    - cron: '15 1 * * *'
+
   workflow_dispatch:
     inputs:
       run_mode:
-        description: 'Select Mode: upload (Posts next Part 1 or Part 2) OR report (Sends Whapi WhatsApp Report)'
+        description: 'Select mode: upload (post next video) or report (send WhatsApp analytics)'
         required: true
+        default: 'upload'
         type: choice
         options:
           - upload
           - report
-        default: 'upload'
-  schedule:
-    # Exact 1.5-hour intervals from 6:00 PM PKT (13:00 UTC) to 6:00 AM PKT (01:00 UTC):
-    - cron: '0 13 * * *'    # 6:00 PM PKT
-    - cron: '30 14 * * *'   # 7:30 PM PKT
-    - cron: '0 16 * * *'    # 9:00 PM PKT
-    - cron: '30 17 * * *'   # 10:30 PM PKT
-    - cron: '0 19 * * *'    # 12:00 AM PKT
-    - cron: '30 20 * * *'   # 1:30 AM PKT
-    - cron: '0 22 * * *'    # 3:00 AM PKT
-    - cron: '30 23 * * *'   # 4:30 AM PKT
-    - cron: '0 1 * * *'     # 6:00 AM PKT
-    - cron: '15 1 * * *'    # 6:15 AM PKT -> Daily Whapi WhatsApp Report
+
+permissions:
+  contents: write
 
 jobs:
   autopilot:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Restore Queue & Daily Log Cache
+      - name: Install FFmpeg & Bold Fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-liberation
+
+      - name: Install Python dependencies
+        run: |
+          pip install --quiet requests edge-tts
+
+      - name: Restore queue & analytics log cache
         uses: actions/cache@v4
         with:
           path: |
@@ -43,24 +59,22 @@ jobs:
           restore-keys: |
             usman-edits-state-
 
-      - name: Install FFmpeg & Fonts
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
-
-      - name: Install Dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run Engine (Groq Primary + Zernio + Whapi Report)
+      - name: Run Story Engine or Daily Analytics Report
         env:
-          PRIMARY_AI: 'groq'
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PRIMARY_AI: 'groq'
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
           ZERNIO_TIKTOK_ID: ${{ secrets.ZERNIO_TIKTOK_ID }}
           WHAPI_TOKEN: ${{ secrets.WHAPI_TOKEN }}
           WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+          TIKTOK_USERNAMES: 'osmaneditsofficial'
           RUN_MODE: ${{ github.event.inputs.run_mode || (github.event.schedule == '15 1 * * *' && 'report' || 'upload') }}
-        run: python story_engine.py
+        run: |
+          if [ "$RUN_MODE" = "report" ]; then
+            python analytics_report.py
+          else
+            python story_engine.py
+          fi
