@@ -42,7 +42,7 @@ MANDATORY HOOK & RETENTION RULES (DO NOT VIOLATE):
 3. part_2 length: 85 to 95 words total (32 to 36 seconds spoken). Must start with "Part 2." followed immediately by an intense 15-second hook continuation, deliver a satisfying shocking twist, and end with: "What would you have done? Comment below and follow for tonight's next story."
 4. Clean natural spoken English only (no brackets, no emojis, no sound-effect tags inside part_1 or part_2).
 
-Return ONLY valid JSON with these exact keys:
+Return ONLY a single JSON object (NOT a list) with these exact keys:
 {
   "title": "Short 4-word dramatic title",
   "image_prompt": "Dark moody cinematic scene matching the exact opening hook, vertical 9:16, dramatic shadows, photorealistic, no text",
@@ -123,8 +123,9 @@ def fetch_zernio_all_posts():
         return []
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
     endpoints = [
+        f"https://api.zernio.com/v1/posts?accountId={ZERNIO_TIKTOK_ID}&limit=100",
         f"https://api.zernio.com/v1/posts?account_id={ZERNIO_TIKTOK_ID}&limit=100",
-        f"https://api.zernio.com/v1/accounts/{ZERNIO_TIKTOK_ID}/posts?limit=100",
+        "https://api.zernio.com/v1/posts?limit=100",
     ]
     for url in endpoints:
         try:
@@ -168,11 +169,12 @@ def send_daily_report():
             metrics = p.get("metrics") or p.get("analytics") or {}
             views = int(metrics.get("views") or p.get("views") or p.get("view_count") or 0)
             total_views += views
-            cap = (p.get("caption") or p.get("title") or "Untitled Post").split("#")[0].strip()[:42]
-            raw_dt = p.get("published_at") or p.get("created_at") or p.get("scheduled_at") or ""
+            cap = (p.get("content") or p.get("caption") or p.get("title") or "Untitled Post").split("#")[0].strip()[:42]
+            raw_dt = p.get("publishedAt") or p.get("published_at") or p.get("createdAt") or p.get("created_at") or ""
             dt_pkt = format_iso_to_pkt(raw_dt)
+            status_tag = p.get("status", "published").upper()
             post_lines.append(
-                f"{idx}. 🎬 *{cap}*\n"
+                f"{idx}. 🎬 *{cap}* [{status_tag}]\n"
                 f"   👁️ Views: *{views:,}* | 📅 {dt_pkt}"
             )
 
@@ -213,7 +215,12 @@ def parse_clean_json(raw_text):
         txt = parts[1] if len(parts) > 1 else txt
         if txt.startswith("json"):
             txt = txt[4:]
-    return json.loads(txt.strip())
+    parsed = json.loads(txt.strip())
+    if isinstance(parsed, list):
+        parsed = parsed[0]
+    if not isinstance(parsed, dict):
+        raise ValueError("AI response is not a JSON dict")
+    return parsed
 
 
 def call_groq_story():
@@ -458,7 +465,7 @@ def fetch_pexels_and_pixabay_clips(keywords, needed=6):
     return clips
 
 
-# ================= ULTRA-FAST NATIVE FFMPEG ASSEMBLY (< 3.8 MB FOR ZERNIO 4.5MB LIMIT) =================
+# ================= ULTRA-FAST NATIVE FFMPEG ASSEMBLY (< 3.8 MB) =================
 def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_clips, out_mp4):
     seg_files = []
     rem = total_dur
@@ -504,7 +511,6 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
         for sf in seg_files:
             f.write(f"file '{os.path.abspath(sf)}'\n")
 
-    # Strict < 3.8 MB target (750k video + 64k audio => ~3.2 MB for 32s video) to pass Vercel 4.5MB payload limit
     ass_escaped = os.path.abspath(ass_path).replace("\\", "/").replace(":", "\\:")
     run_cmd([
         "ffmpeg", "-y",
@@ -522,7 +528,7 @@ def assemble_video_ffmpeg(audio_path, ass_path, total_dur, hook_img_path, stock_
     return out_mp4
 
 
-# ================= ZERNIO TIKTOK PUBLISHER (PRESIGN + DIRECT FALLBACK) =================
+# ================= ZERNIO TIKTOK PUBLISHER (EXACT ZERNIO V1 SCHEMA) =================
 def publish_via_zernio(video_path, caption_text):
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing in GitHub Secrets!")
@@ -531,59 +537,64 @@ def publish_via_zernio(video_path, caption_text):
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
     print(f"[5/5 ZERNIO 1/2] Uploading MP4 ({size_mb:.2f} MB) to Zernio...")
 
-    media_url = None
-    # Try Zernio presigned upload URL first (bypasses serverless payload cap if supported)
-    try:
-        pre = requests.post(
-            "https://api.zernio.com/v1/media/presign",
-            headers={**headers, "Content-Type": "application/json"},
-            json={"filename": os.path.basename(video_path), "contentType": "video/mp4"},
-            timeout=15,
+    with open(video_path, "rb") as vf:
+        up = requests.post(
+            "https://api.zernio.com/v1/media/upload",
+            headers=headers,
+            files={"file": (os.path.basename(video_path), vf, "video/mp4")},
+            timeout=60,
         )
-        if pre.ok:
-            pj = pre.json()
-            upload_url = pj.get("uploadUrl") or pj.get("upload_url") or pj.get("url")
-            public_url = pj.get("publicUrl") or pj.get("public_url") or pj.get("fileUrl")
-            if upload_url and public_url:
-                with open(video_path, "rb") as vf:
-                    put_r = requests.put(upload_url, data=vf, headers={"Content-Type": "video/mp4"}, timeout=60)
-                if put_r.ok:
-                    media_url = public_url
-    except Exception:
-        pass
+    if not up.ok:
+        raise RuntimeError(f"Zernio upload failed ({up.status_code}): {up.text[:300]}")
 
+    up_json = up.json()
+    print(f"[ZERNIO UPLOAD RESPONSE] {json.dumps(up_json)[:300]}")
+    media_url = (
+        up_json.get("url")
+        or up_json.get("media_url")
+        or up_json.get("fileUrl")
+        or up_json.get("data", {}).get("url")
+    )
     if not media_url:
-        with open(video_path, "rb") as vf:
-            up = requests.post(
-                "https://api.zernio.com/v1/media/upload",
-                headers=headers,
-                files={"file": (os.path.basename(video_path), vf, "video/mp4")},
-                timeout=60,
-            )
-        if not up.ok:
-            raise RuntimeError(f"Zernio upload failed ({up.status_code}): {up.text[:250]}")
-        up_json = up.json()
-        media_url = up_json.get("url") or up_json.get("media_url") or up_json.get("data", {}).get("url")
+        raise RuntimeError(f"Could not extract media URL from Zernio upload response: {up_json}")
 
-    print(f"[5/5 ZERNIO 2/2] Publishing to TikTok ID {ZERNIO_TIKTOK_ID}...")
+    print(f"[5/5 ZERNIO 2/2] Publishing NOW to TikTok ID {ZERNIO_TIKTOK_ID}...")
 
+    # Official Zernio v1/posts schema with publishNow=True & TikTok platformSettings
     post_body = {
-        "account_id": ZERNIO_TIKTOK_ID,
-        "platform": "tiktok",
-        "caption": caption_text,
-        "media_url": media_url,
-        "privacy_level": "PUBLIC_TO_EVERYONE",
+        "content": caption_text,
+        "publishNow": True,
+        "mediaItems": [
+            {
+                "type": "video",
+                "url": media_url,
+            }
+        ],
+        "platforms": [
+            {
+                "platform": "tiktok",
+                "accountId": ZERNIO_TIKTOK_ID,
+                "platformSpecificData": {
+                    "privacyLevel": "PUBLIC_TO_EVERYONE",
+                    "allowComment": True,
+                    "allowDuet": True,
+                    "allowStitch": True,
+                },
+            }
+        ],
     }
+
     res = requests.post(
         "https://api.zernio.com/v1/posts",
         headers={**headers, "Content-Type": "application/json"},
         json=post_body,
         timeout=45,
     )
+    print(f"[ZERNIO POST RESPONSE ({res.status_code})] {res.text[:400]}")
     if not res.ok:
-        raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:250]}")
+        raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:300]}")
 
-    print(f"[ZERNIO SUCCESS] Published to TikTok ({ZERNIO_TIKTOK_ID})!")
+    print(f"[ZERNIO SUCCESS] Published live to TikTok ({ZERNIO_TIKTOK_ID})!")
     return res.json()
 
 
