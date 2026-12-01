@@ -223,7 +223,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return dur
 
 
-# ================= PARALLEL VISUAL FETCH =================
+# ================= PARALLEL VISUAL FETCH (WITH GUARANTEED COVER FALLBACK) =================
 def _dl_cover(img_prompt):
     hook_img = os.path.join(WORK_DIR, "hook.jpg")
     enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, vertical 9:16")
@@ -235,6 +235,25 @@ def _dl_cover(img_prompt):
             return hook_img
     except Exception:
         pass
+
+    # Fallback portrait photo from Pexels if Pollinations is slow
+    if PEXELS_API_KEY:
+        try:
+            r = requests.get(
+                "https://api.pexels.com/v1/search",
+                headers={"Authorization": PEXELS_API_KEY},
+                params={"query": "dramatic woman dark portrait", "orientation": "portrait", "per_page": 1},
+                timeout=6,
+            )
+            if r.ok and r.json().get("photos"):
+                purl = r.json()["photos"][0]["src"]["large2x"]
+                pr = requests.get(purl, timeout=8)
+                if pr.ok and len(pr.content) > 5000:
+                    with open(hook_img, "wb") as f:
+                        f.write(pr.content)
+                    return hook_img
+        except Exception:
+            pass
     return None
 
 
@@ -340,23 +359,57 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         "ffmpeg", "-y", *inputs,
         "-filter_complex", filter_complex,
         "-map", "[outv]", "-map", f"{audio_idx}:a",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-        "-maxrate", "900k", "-bufsize", "1800k",
-        "-c:a", "aac", "-b:a", "64k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+        "-maxrate", "1200k", "-bufsize", "2400k",
+        "-c:a", "aac", "-b:a", "96k",
         "-movflags", "+faststart", "-shortest", out_mp4,
     ])
 
 
-# ================= FAST ZERNIO PUBLISH + STATUS LOG =================
+# ================= ZERNIO OFFICIAL CDN UPLOAD + TIKTOK LIVE PUBLISH =================
+def upload_to_zernio_cdn(video_path, headers):
+    # Step 1: Zernio Presigned URL -> returns https://media.zernio.com/media/... (TikTok-whitelisted CDN!)
+    pre = requests.post(
+        "https://api.zernio.com/v1/media/presign",
+        headers={**headers, "Content-Type": "application/json"},
+        json={"filename": "episode.mp4", "contentType": "video/mp4"},
+        timeout=12,
+    )
+    if pre.ok:
+        pj = pre.json()
+        upload_url = pj.get("uploadUrl") or pj.get("upload_url") or pj.get("url")
+        public_url = pj.get("publicUrl") or pj.get("public_url") or pj.get("fileUrl")
+        if upload_url and public_url:
+            with open(video_path, "rb") as vf:
+                put_r = requests.put(upload_url, data=vf, headers={"Content-Type": "video/mp4"}, timeout=25)
+            if put_r.ok:
+                print(f"[ZERNIO CDN] Uploaded to official CDN: {public_url}")
+                return public_url
+
+    # Step 2: Direct multipart to /v1/media
+    with open(video_path, "rb") as vf:
+        mp = requests.post(
+            "https://api.zernio.com/v1/media",
+            headers=headers,
+            files={"file": ("episode.mp4", vf, "video/mp4")},
+            timeout=25,
+        )
+    if mp.ok:
+        mj = mp.json()
+        url = mj.get("url") or mj.get("fileUrl") or mj.get("data", {}).get("url")
+        if url:
+            print(f"[ZERNIO MEDIA] Uploaded: {url}")
+            return url
+
+    raise RuntimeError(f"Zernio CDN upload failed: presign={pre.status_code}, media={mp.status_code} {mp.text[:200]}")
+
+
 def publish_zernio_fast(video_path, caption_text):
     if not ZERNIO_API_KEY or not ZERNIO_TIKTOK_ID:
         raise RuntimeError("ZERNIO_API_KEY or ZERNIO_TIKTOK_ID missing!")
 
     headers = {"Authorization": f"Bearer {ZERNIO_API_KEY}"}
-    with open(video_path, "rb") as vf:
-        tr = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": vf}, timeout=12)
-    tr.raise_for_status()
-    media_url = tr.json()["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
+    media_url = upload_to_zernio_cdn(video_path, headers)
 
     post_body = {
         "content": caption_text,
@@ -379,20 +432,14 @@ def publish_zernio_fast(video_path, caption_text):
         "https://api.zernio.com/v1/posts",
         headers={**headers, "Content-Type": "application/json"},
         json=post_body,
-        timeout=15,
+        timeout=20,
     )
-    print(f"[ZERNIO CREATE ({res.status_code})] {res.text[:350]}")
-    if not res.ok:
-        raise RuntimeError(f"Zernio post failed ({res.status_code}): {res.text[:250]}")
+    print(f"[ZERNIO CREATE ({res.status_code})] {res.text[:600]}")
 
-    res_json = res.json()
-    post_id = (res_json.get("post") or res_json).get("_id")
-    if post_id:
-        time.sleep(5)
-        chk = requests.get(f"https://api.zernio.com/v1/posts/{post_id}", headers=headers, timeout=10)
-        if chk.ok:
-            print(f"[ZERNIO STATUS] {chk.text[:400]}")
-    return res_json
+    if res.status_code == 207 or not res.ok:
+        raise RuntimeError(f"TikTok publish rejected by Zernio ({res.status_code}): {res.text[:500]}")
+
+    return res.json()
 
 
 # ================= MAIN RUNNER =================
