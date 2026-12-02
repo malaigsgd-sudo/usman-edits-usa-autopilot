@@ -2,18 +2,8 @@ name: USA Peak TikTok Autopilot & Daily Report
 
 on:
   schedule:
-    # USA Peak Window in PKT (UTC+5): 6:00 PM PKT to 4:30 AM PKT (every 1.5 hours = 8 slots)
-    - cron: '0 13 * * *'   # 06:00 PM PKT (Part 1)
-    - cron: '30 14 * * *'  # 07:30 PM PKT (Part 2)
-    - cron: '0 16 * * *'   # 09:00 PM PKT (Part 1)
-    - cron: '30 17 * * *'  # 10:30 PM PKT (Part 2)
-    - cron: '0 19 * * *'   # 12:00 AM PKT (Part 1)
-    - cron: '30 20 * * *'  # 01:30 AM PKT (Part 2)
-    - cron: '0 22 * * *'   # 03:00 AM PKT (Part 1)
-    - cron: '30 23 * * *'  # 04:30 AM PKT (Part 2)
-    # Daily WhatsApp Analytics Report at 6:15 AM PKT (01:15 UTC)
+    - cron: '*/15 * * * *'
     - cron: '15 1 * * *'
-
   workflow_dispatch:
     inputs:
       run_mode:
@@ -70,10 +60,15 @@ jobs:
           WHAPI_TOKEN: ${{ secrets.WHAPI_TOKEN }}
           WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
           TIKTOK_USERNAMES: 'osmaneditsofficial'
-          RUN_MODE: ${{ github.event.inputs.run_mode || (github.event.schedule == '15 1 * * *' && 'report' || 'upload') }}
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'auto' }}
         run: |
-          if [ "$RUN_MODE" = "report" ]; then
-            python analytics_report.py
-          else
-            python story_engine.py
-          fi
+          python -c "
+          import os, subprocess
+          from datetime import datetime, timezone, timedelta
+          pkt = datetime.now(timezone(timedelta(hours=5)))
+          mode = os.environ.get('RUN_MODE', 'auto')
+          if mode == 'report' or (mode == 'auto' and pkt.hour == 6 and pkt.minute < 30):
+              subprocess.run(['python', 'analytics_report.py'], check=True)
+          else:
+              subprocess.run(['python', 'story_engine.py'], check=True)
+          "
