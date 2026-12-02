@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import random
 import asyncio
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -25,29 +26,61 @@ os.makedirs(WORK_DIR, exist_ok=True)
 
 PKT = timezone(timedelta(hours=5))
 
-STORY_PROMPT = """
-Write an ultra-viral, heart-stopping first-person TikTok betrayal/secret/revenge story for a USA audience split into Part 1 and Part 2.
-STRICT LENGTH & HOOK RULES:
+STORY_ANGLES = [
+    "a hidden dashcam recording inside a husband's car",
+    "a secret second bank account discovered during a house closing",
+    "a baby monitor audio clip recorded at 3 AM",
+    "an unopened envelope left behind by a mother-in-law",
+    "a DNA ancestry kit result that exposed a 10-year lie",
+    "a locked storage unit key found inside an old jacket",
+    "a smart doorbell video from a night the spouse claimed to be out of town",
+    "a burner phone hidden inside a hollowed-out book",
+    "a deleted voicemail recovered from an old cloud backup",
+    "a hotel receipt found inside a dry-cleaning bag",
+    "a prenup clause triggered by an accidental confession",
+    "a twin sibling secretly swapping places at a family dinner",
+    "a private investigator photo slipped under the front door",
+    "a live Bluetooth connection exposing a secret call in the driveway",
+    "a handwritten will discovered behind a basement mirror",
+]
+
+
+def build_story_prompt(used_titles):
+    chosen_angle = random.choice(STORY_ANGLES)
+    avoid_block = ""
+    if used_titles:
+        recent = ", ".join(f'"{t}"' for t in used_titles[-30:])
+        avoid_block = f"\nNEVER reuse or repeat ANY of these already-published stories or similar plots: [{recent}]."
+
+    return f"""
+Write a 100% BRAND-NEW, ultra-viral, heart-stopping first-person TikTok betrayal/secret/revenge story for a USA audience split into Part 1 and Part 2.
+MANDATORY FRESH TOPIC FOR THIS EPISODE: Base the plot around {chosen_angle}.{avoid_block}
+
+STRICT LENGTH, HOOK & SCENE-SYNC RULES:
 1. WORD COUNT IS CRITICAL:
    - "part_1" MUST be between 90 and 105 words (32 to 35 seconds when read aloud).
    - "part_2" MUST be between 90 and 105 words (32 to 35 seconds when read aloud).
 2. JAW-DROPPING OPENING HOOK (First 15-20 seconds = first 52-60 words of part_1):
-   - Open mid-action with a shocking confession or red-handed discovery in the VERY FIRST 6 WORDS (hidden camera footage, secret second phone, DNA test, locked safe, secret bank transfer).
+   - Open mid-action with a shocking confession or red-handed discovery in the VERY FIRST 6 WORDS.
    - Zero slow intros, zero backstory, zero greetings. Every single sentence in the first 20 seconds must escalate panic and curiosity.
 3. part_1 MUST end on a peak cliffhanger with: "Follow now because Part 2 drops in ninety minutes."
 4. part_2 MUST start with "Part 2." followed immediately by an explosive hook continuation, deliver a brutal twist, and end with: "What would you have done? Comment below and follow for tonight's next story."
-5. Clean spoken English only (no brackets, no emojis, no stage directions).
+5. SCENE-BY-SCENE PEXELS KEYWORDS (CRITICAL FOR EDITING):
+   - Provide "scenes_p1": an ordered list of 11 short 2-to-3-word Pexels stock video search queries matching every 3-second moment of part_1 in exact chronological order (e.g., ["woman shocked dark", "hidden camera lens", "smartphone screen night", "locked safe metal", "secret papers desk", "car headlights driveway", "front door shadow", "woman crying dark", "hallway footsteps night", "clock ticking midnight", "woman staring window"]).
+   - Provide "scenes_p2": an ordered list of 11 short 2-to-3-word Pexels stock video search queries matching every 3-second moment of part_2 in exact chronological order.
+6. Clean spoken English only (no brackets, no emojis, no stage directions).
 
 Return ONLY a valid JSON object:
-{
-  "title": "Short 4-word dramatic title",
-  "image_prompt": "Dramatic cinematic close-up portrait of a shocked woman or mysterious dramatic scene matching the hook, glowing warm rim lighting, high contrast, vertical 9:16, photorealistic, no text",
-  "search_keywords": ["woman dark room", "night city rain", "person phone night", "dark hallway"],
+{{
+  "title": "Unique 4-word dramatic title",
+  "image_prompt": "Dramatic cinematic close-up portrait of a shocked person or mysterious dramatic scene matching the hook, glowing warm rim lighting, high contrast, vertical 9:16, photorealistic, no text",
   "part_1": "90-105 words spoken text Part 1...",
   "part_2": "90-105 words spoken text Part 2...",
+  "scenes_p1": ["kw1", "kw2", "kw3", "kw4", "kw5", "kw6", "kw7", "kw8", "kw9", "kw10", "kw11"],
+  "scenes_p2": ["kw1", "kw2", "kw3", "kw4", "kw5", "kw6", "kw7", "kw8", "kw9", "kw10", "kw11"],
   "caption_p1": "Viral USA TikTok caption Part 1 #storytime #redditstories #fyp #viral #part1 #usa",
   "caption_p2": "Viral USA TikTok caption Part 2 #storytime #redditstories #fyp #viral #part2 #usa"
-}
+}}
 """
 
 
@@ -85,7 +118,7 @@ def get_duration(path):
     return float(out.strip())
 
 
-# ================= INSTANT AI STORY (GUARANTEED 90-105 WORDS = 32-35s) =================
+# ================= INSTANT AI STORY (UNIQUE EVERY CYCLE) =================
 def parse_json_obj(raw):
     t = raw.strip()
     if "```" in t:
@@ -96,13 +129,17 @@ def parse_json_obj(raw):
     return obj[0] if isinstance(obj, list) else obj
 
 
-def is_valid_length(data):
+def is_valid_story(data, used_titles):
     p1_w = len(str(data.get("part_1", "")).split())
     p2_w = len(str(data.get("part_2", "")).split())
-    return p1_w >= 75 and p2_w >= 75
+    title = str(data.get("title", "")).strip().lower()
+    already_used = any(title == u.strip().lower() for u in used_titles)
+    return p1_w >= 75 and p2_w >= 75 and not already_used
 
 
-def generate_story_fast():
+def generate_story_fast(used_titles):
+    prompt = build_story_prompt(used_titles)
+
     if GROQ_API_KEY:
         for m in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
             try:
@@ -111,15 +148,15 @@ def generate_story_fast():
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
                     json={
                         "model": m,
-                        "messages": [{"role": "user", "content": STORY_PROMPT}],
+                        "messages": [{"role": "user", "content": prompt}],
                         "response_format": {"type": "json_object"},
-                        "temperature": 0.9,
+                        "temperature": 1.0,
                     },
                     timeout=9,
                 )
                 if r.ok:
                     data = parse_json_obj(r.json()["choices"][0]["message"]["content"])
-                    if is_valid_length(data):
+                    if is_valid_story(data, used_titles):
                         data["ai_used"] = f"Groq ({m})"
                         return data
             except Exception as e:
@@ -130,14 +167,14 @@ def generate_story_fast():
             r = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
                 json={
-                    "contents": [{"parts": [{"text": STORY_PROMPT}]}],
-                    "generationConfig": {"responseMimeType": "application/json"},
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 1.0},
                 },
                 timeout=9,
             )
             if r.ok:
                 data = parse_json_obj(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-                if is_valid_length(data):
+                if is_valid_story(data, used_titles):
                     data["ai_used"] = "Gemini-Flash"
                     return data
         except Exception as e:
@@ -145,13 +182,47 @@ def generate_story_fast():
 
     r = requests.post(
         "https://text.pollinations.ai/openai",
-        json={"model": "openai", "messages": [{"role": "user", "content": STORY_PROMPT}], "response_format": {"type": "json_object"}},
+        json={
+            "model": "openai",
+            "seed": random.randint(1000, 999999),
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+        },
         timeout=14,
     )
     r.raise_for_status()
     data = parse_json_obj(r.json()["choices"][0]["message"]["content"])
     data["ai_used"] = "Pollinations"
     return data
+
+
+# ================= AUTO-EXTRACT 3-SECOND KEYWORDS FROM SCRIPT IF NEEDED =================
+STOPWORDS = {
+    "the", "and", "was", "were", "that", "this", "with", "from", "have", "had",
+    "into", "when", "what", "where", "who", "why", "how", "your", "their", "there",
+    "here", "just", "now", "then", "than", "for", "are", "but", "not", "you", "his",
+    "her", "she", "him", "they", "them", "our", "out", "about", "after", "before",
+    "because", "follow", "part", "drops", "ninety", "minutes", "comment", "below",
+    "tonight", "next", "story", "would", "done", "said", "told", "knew", "could",
+}
+
+
+def derive_3s_keywords_from_script(script_text, ai_scenes, target_count=11):
+    """Aligns 1 keyword per 3-second spoken chunk directly from the script words + AI scene plan."""
+    words = [re.sub(r"[^\w]", "", w).lower() for w in script_text.split()]
+    words = [w for w in words if w]
+    chunk_size = max(6, len(words) // target_count)
+    derived = []
+    for i in range(target_count):
+        ai_kw = ai_scenes[i].strip() if (isinstance(ai_scenes, list) and i < len(ai_scenes) and ai_scenes[i]) else ""
+        if ai_kw:
+            derived.append(ai_kw)
+        else:
+            seg = words[i * chunk_size : (i + 1) * chunk_size]
+            nouns = [w for w in seg if len(w) > 3 and w not in STOPWORDS]
+            kw = " ".join(nouns[:2]) if nouns else "dark mystery night"
+            derived.append(kw)
+    return derived
 
 
 # ================= RESILIENT VOICEOVER + EXTRA-LARGE BOLD YELLOW SUBTITLES =================
@@ -235,12 +306,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return dur
 
 
-# ================= PARALLEL VISUAL FETCH (GUARANTEED CLIPS + COVER) =================
+# ================= FAST PARALLEL VISUAL FETCH (10+ WORD-SYNCED CLIPS IN ~4 SECONDS) =================
 def _dl_cover(img_prompt):
     hook_img = os.path.join(WORK_DIR, "hook.jpg")
+    seed = random.randint(10, 9999)
     enc = requests.utils.quote(f"{img_prompt}, dramatic close up face, warm cinematic glow, vertical 9:16")
     try:
-        r = requests.get(f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&nologo=false", timeout=10)
+        r = requests.get(f"https://image.pollinations.ai/prompt/{enc}?width=720&height=1280&nologo=false&seed={seed}", timeout=9)
         if r.ok and len(r.content) > 5000:
             with open(hook_img, "wb") as f:
                 f.write(r.content)
@@ -253,12 +325,12 @@ def _dl_cover(img_prompt):
             r = requests.get(
                 "https://api.pexels.com/v1/search",
                 headers={"Authorization": PEXELS_API_KEY},
-                params={"query": "dramatic dark portrait", "orientation": "portrait", "per_page": 1},
-                timeout=8,
+                params={"query": "dramatic dark portrait", "orientation": "portrait", "per_page": 5, "page": random.randint(1, 5)},
+                timeout=6,
             )
             if r.ok and r.json().get("photos"):
-                purl = r.json()["photos"][0]["src"]["large2x"]
-                pr = requests.get(purl, timeout=10)
+                purl = random.choice(r.json()["photos"])["src"]["large2x"]
+                pr = requests.get(purl, timeout=8)
                 if pr.ok and len(pr.content) > 5000:
                     with open(hook_img, "wb") as f:
                         f.write(pr.content)
@@ -268,17 +340,17 @@ def _dl_cover(img_prompt):
     return None
 
 
-def _dl_clip(idx, kw):
-    out_p = os.path.join(WORK_DIR, f"c_{idx}.mp4")
-    queries = [kw, "dark night", "city night", "woman dark"]
+def _dl_clip_for_scene(idx, kw):
+    out_p = os.path.join(WORK_DIR, f"scene_{idx}.mp4")
+    queries = [kw, "dark mystery", "night street", "woman dark"]
     for q in queries:
         if PEXELS_API_KEY:
             try:
                 r = requests.get(
                     "https://api.pexels.com/videos/search",
                     headers={"Authorization": PEXELS_API_KEY},
-                    params={"query": q, "orientation": "portrait", "per_page": 3},
-                    timeout=8,
+                    params={"query": q, "orientation": "portrait", "per_page": 4},
+                    timeout=6,
                 )
                 if r.ok:
                     vids = r.json().get("videos", [])
@@ -289,7 +361,7 @@ def _dl_clip(idx, kw):
                         if not vf and vfiles:
                             vf = vfiles[0]
                         if vf and vf.get("link"):
-                            vr = requests.get(vf["link"], timeout=12)
+                            vr = requests.get(vf["link"], timeout=9)
                             if vr.ok and len(vr.content) > 30000:
                                 with open(out_p, "wb") as f:
                                     f.write(vr.content)
@@ -301,8 +373,8 @@ def _dl_clip(idx, kw):
             try:
                 r = requests.get(
                     "https://pixabay.com/api/videos/",
-                    params={"key": PIXABAY_API_KEY, "q": q, "per_page": 3},
-                    timeout=8,
+                    params={"key": PIXABAY_API_KEY, "q": q, "per_page": 4},
+                    timeout=6,
                 )
                 if r.ok:
                     hits = r.json().get("hits", [])
@@ -310,7 +382,7 @@ def _dl_clip(idx, kw):
                         h = hits[idx % len(hits)]
                         u = h.get("videos", {}).get("small", {}).get("url") or h.get("videos", {}).get("tiny", {}).get("url")
                         if u:
-                            vr = requests.get(u, timeout=12)
+                            vr = requests.get(u, timeout=9)
                             if vr.ok and len(vr.content) > 30000:
                                 with open(out_p, "wb") as f:
                                     f.write(vr.content)
@@ -320,18 +392,17 @@ def _dl_clip(idx, kw):
     return None
 
 
-def fetch_visuals_parallel(img_prompt, keywords):
-    kws = (list(keywords) + ["dark night", "city rain", "mystery shadow"])[:3]
-    with ThreadPoolExecutor(max_workers=4) as ex:
+def fetch_scene_synced_visuals(img_prompt, scene_keywords):
+    with ThreadPoolExecutor(max_workers=8) as ex:
         f_cov = ex.submit(_dl_cover, img_prompt)
-        f_clips = [ex.submit(_dl_clip, i, kw) for i, kw in enumerate(kws)]
+        f_clips = [ex.submit(_dl_clip_for_scene, i, kw) for i, kw in enumerate(scene_keywords)]
         hook_img = f_cov.result()
         clips = [fc.result() for fc in f_clips if fc.result()]
-    print(f"[VISUALS] Cover: {bool(hook_img)} | Video Clips: {len(clips)}")
+    print(f"[VISUALS] Cover(2s): {bool(hook_img)} | Word-Synced 3s Clips: {len(clips)}/{len(scene_keywords)}")
     return hook_img, clips
 
 
-# ================= GUARANTEED FULL-DURATION SINGLE-PASS FFMPEG RENDER =================
+# ================= 2s COVER + EVERY 3s SCENE-SYNCED SINGLE-PASS RENDER =================
 def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4):
     inputs = []
     filter_parts = []
@@ -339,9 +410,9 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
     idx = 0
     rem = dur
 
-    # 1. Cover image for first 5.5s (or full duration if no video clips available!)
+    # 1. Cover image strictly for 2.0 seconds (or full duration only if 0 clips downloaded)
     if hook_img and os.path.exists(hook_img):
-        d0 = min(5.5, rem) if clips else rem
+        d0 = min(2.0, rem) if clips else rem
         inputs.extend(["-loop", "1", "-t", f"{d0:.2f}", "-i", hook_img])
         filter_parts.append(
             f"[{idx}:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.08:saturation=1.15,fps=24,setsar=1[v{idx}]"
@@ -350,12 +421,12 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         idx += 1
         rem -= d0
 
-    # 2. Fill remaining duration completely with stock video clips
+    # 2. Switch to a brand-new word-synced Pexels/Pixabay clip every 3.0 seconds
     c_idx = 0
     while rem > 0.1 and clips:
         src = clips[c_idx % len(clips)]
         c_idx += 1
-        cut = min(5.0, rem)
+        cut = min(3.0, rem)
         inputs.extend(["-stream_loop", "-1", "-t", f"{cut:.2f}", "-i", src])
         filter_parts.append(
             f"[{idx}:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.05:brightness=-0.03,fps=24,setsar=1[v{idx}]"
@@ -364,7 +435,7 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         idx += 1
         rem -= cut
 
-    # 3. Safety fallback: if zero visuals downloaded, generate dark moody animated background for full duration
+    # 3. Safety fallback if 0 visuals downloaded
     if idx == 0:
         inputs.extend(["-f", "lavfi", "-t", f"{dur:.2f}", "-i", "color=c=0x0d0f18:s=720x1280:r=24"])
         filter_parts.append("[0:v]setsar=1[v0]")
@@ -385,7 +456,7 @@ def render_single_pass_turbo(audio_path, ass_path, dur, hook_img, clips, out_mp4
         "-filter_complex", filter_complex,
         "-map", "[outv]", "-map", f"{audio_idx}:a",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-        "-maxrate", "1200k", "-bufsize", "2400k",
+        "-maxrate", "1300k", "-bufsize", "2600k",
         "-c:a", "aac", "-b:a", "96k",
         "-movflags", "+faststart", "-shortest", out_mp4,
     ])
@@ -396,7 +467,7 @@ def upload_to_zernio_cdn(video_path, headers):
     pre = requests.post(
         "https://api.zernio.com/v1/media/presign",
         headers={**headers, "Content-Type": "application/json"},
-        json={"filename": "episode.mp4", "contentType": "video/mp4"},
+        json={"filename": f"ep_{random.randint(10000,99999)}.mp4", "contentType": "video/mp4"},
         timeout=12,
     )
     if pre.ok:
@@ -414,7 +485,7 @@ def upload_to_zernio_cdn(video_path, headers):
         mp = requests.post(
             "https://api.zernio.com/v1/media",
             headers=headers,
-            files={"file": ("episode.mp4", vf, "video/mp4")},
+            files={"file": (f"ep_{random.randint(10000,99999)}.mp4", vf, "video/mp4")},
             timeout=25,
         )
     if mp.ok:
@@ -463,33 +534,47 @@ def publish_zernio_fast(video_path, caption_text):
     return res.json()
 
 
-# ================= MAIN RUNNER =================
+# ================= MAIN RUNNER (STRICT PART 1 -> PART 2 -> NEW STORY) =================
 async def main():
     t0 = datetime.now()
-    queue = load_json(QUEUE_FILE, {"pending_part_2": None})
+    queue = load_json(QUEUE_FILE, {"pending_part_2": None, "used_titles": []})
     logs = load_json(LOG_FILE, {"entries": [], "all_history": []})
+    used_titles = queue.setdefault("used_titles", [])
 
     if queue.get("pending_part_2"):
         job = queue["pending_part_2"]
         part, title, script, caption = "Part 2", job["title"], job["part_2"], job["caption_p2"]
-        img_prompt, keywords, ai_used = job["image_prompt"], job["search_keywords"], job.get("ai_used", "Groq")
+        img_prompt = job["image_prompt"]
+        raw_scenes = job.get("scenes_p2") or job.get("search_keywords") or []
+        ai_used = job.get("ai_used", "Groq")
         queue["pending_part_2"] = None
+        if title not in used_titles:
+            used_titles.append(title)
     else:
-        story = generate_story_fast()
+        story = generate_story_fast(used_titles)
         part, title, script, caption = "Part 1", story["title"], story["part_1"], story["caption_p1"]
         img_prompt = story["image_prompt"]
-        keywords = story.get("search_keywords", ["woman dark room", "night city rain", "person phone night"])
+        raw_scenes = story.get("scenes_p1") or story.get("search_keywords") or []
         ai_used = story.get("ai_used", "Groq")
         queue["pending_part_2"] = story
+        if title not in used_titles:
+            used_titles.append(title)
 
-    print(f"[START] {title} — {part} ({ai_used})")
+    queue["used_titles"] = used_titles[-100:]
+    print(f"[START] {title} — {part} ({ai_used}) | Stories Done: {len(queue['used_titles'])}")
 
     audio_f = os.path.join(WORK_DIR, "v.mp3")
     ass_f = os.path.join(WORK_DIR, "c.ass")
     out_mp4 = os.path.join(WORK_DIR, "final.mp4")
 
     dur = await make_voice_and_ass(script, audio_f, ass_f)
-    hook_img, clips = fetch_visuals_parallel(img_prompt, keywords)
+
+    # Calculate exact number of 3-second slots needed after the 2-second cover image
+    num_3s_clips = max(9, int((max(0.0, dur - 2.0) + 2.9) // 3.0))
+    scene_keywords = derive_3s_keywords_from_script(script, raw_scenes, target_count=num_3s_clips)
+    print(f"[SCENE SYNC] 2.0s Cover + {num_3s_clips} x 3.0s Clips: {scene_keywords}")
+
+    hook_img, clips = fetch_scene_synced_visuals(img_prompt, scene_keywords)
     render_single_pass_turbo(audio_f, ass_f, dur, hook_img, clips, out_mp4)
     final_dur = get_duration(out_mp4)
     print(f"[RENDERED] {final_dur:.1f}s ({os.path.getsize(out_mp4)/(1024*1024):.2f} MB) in {(datetime.now()-t0).seconds}s")
