@@ -58,16 +58,16 @@ MANDATORY FRESH TOPIC FOR THIS EPISODE: Base the plot around {chosen_angle}.{avo
 
 STRICT LENGTH, HOOK & SCENE-SYNC RULES:
 1. WORD COUNT IS CRITICAL:
-   - "part_1" MUST be between 90 and 105 words (32 to 35 seconds when read aloud).
-   - "part_2" MUST be between 90 and 105 words (32 to 35 seconds when read aloud).
+  - "part_1" MUST be between 90 and 105 words (32 to 35 seconds when read aloud).
+  - "part_2" MUST be between 90 and 105 words (32 to 35 seconds when read aloud).
 2. JAW-DROPPING OPENING HOOK (First 15-20 seconds = first 52-60 words of part_1):
-   - Open mid-action with a shocking confession or red-handed discovery in the VERY FIRST 6 WORDS.
-   - Zero slow intros, zero backstory, zero greetings. Every single sentence in the first 20 seconds must escalate panic and curiosity.
+  - Open mid-action with a shocking confession or red-handed discovery in the VERY FIRST 6 WORDS.
+  - Zero slow intros, zero backstory, zero greetings. Every single sentence in the first 20 seconds must escalate panic and curiosity.
 3. part_1 MUST end on a peak cliffhanger with: "Follow now because Part 2 drops in ninety minutes."
 4. part_2 MUST start with "Part 2." followed immediately by an explosive hook continuation, deliver a brutal twist, and end with: "What would you have done? Comment below and follow for tonight's next story."
 5. SCENE-BY-SCENE PEXELS KEYWORDS (CRITICAL FOR EDITING):
-   - Provide "scenes_p1": an ordered list of 11 short 2-to-3-word Pexels stock video search queries matching every 3-second moment of part_1 in exact chronological order (e.g., ["woman shocked dark", "hidden camera lens", "smartphone screen night", "locked safe metal", "secret papers desk", "car headlights driveway", "front door shadow", "woman crying dark", "hallway footsteps night", "clock ticking midnight", "woman staring window"]).
-   - Provide "scenes_p2": an ordered list of 11 short 2-to-3-word Pexels stock video search queries matching every 3-second moment of part_2 in exact chronological order.
+  - Provide "scenes_p1": an ordered list of 11 short 2-to-3-word Pexels stock video search queries matching every 3-second moment of part_1 in exact chronological order (e.g., ["woman shocked dark", "hidden camera lens", "smartphone screen night", "locked safe metal", "secret papers desk", "car headlights driveway", "front door shadow", "woman crying dark", "hallway footsteps night", "clock ticking midnight", "woman staring window"]).
+  - Provide "scenes_p2": an ordered list of 11 short 2-to-3-word Pexels stock video search queries matching every 3-second moment of part_2 in exact chronological order.
 6. Clean spoken English only (no brackets, no emojis, no stage directions).
 
 Return ONLY a valid JSON object:
@@ -537,8 +537,22 @@ def publish_zernio_fast(video_path, caption_text):
 # ================= MAIN RUNNER (STRICT PART 1 -> PART 2 -> NEW STORY) =================
 async def main():
     t0 = datetime.now()
-    queue = load_json(QUEUE_FILE, {"pending_part_2": None, "used_titles": []})
+    queue = load_json(QUEUE_FILE, {"pending_part_2": None, "used_titles": [], "last_post_ts": 0})
     logs = load_json(LOG_FILE, {"entries": [], "all_history": []})
+
+    # Automatic schedule guard: USA Peak Window (6:00 PM PKT to 5:15 AM PKT) + 85 min gap
+    if os.environ.get("RUN_MODE") == "auto":
+        pkt_now = now_pkt()
+        in_peak = (pkt_now.hour >= 18) or (pkt_now.hour < 5) or (pkt_now.hour == 5 and pkt_now.minute <= 15)
+        if not in_peak:
+            print(f"[SKIP] Outside USA Peak Window ({pkt_now.strftime('%I:%M %p PKT')}).")
+            return
+        last_ts = queue.get("last_post_ts", 0)
+        mins_since = (datetime.now(timezone.utc).timestamp() - last_ts) / 60.0
+        if last_ts and mins_since < 82:
+            print(f"[SKIP] Last video posted {mins_since:.1f} mins ago (waiting for 85 min gap).")
+            return
+
     used_titles = queue.setdefault("used_titles", [])
 
     if queue.get("pending_part_2"):
@@ -581,6 +595,7 @@ async def main():
 
     publish_zernio_fast(out_mp4, caption)
 
+    queue["last_post_ts"] = datetime.now(timezone.utc).timestamp()
     save_json(QUEUE_FILE, queue)
     rec = {"title": title, "part": part, "ai_used": ai_used, "status": "POSTED", "duration": int(final_dur), "time": now_pkt().strftime("%d %b, %I:%M %p PKT")}
     logs["entries"].append(rec)
